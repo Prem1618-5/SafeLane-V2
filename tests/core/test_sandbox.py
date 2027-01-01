@@ -97,6 +97,14 @@ def test_output_flood_is_cut():
 
 
 @needs_gvisor
+@pytest.mark.parametrize("code,limit", [("pass", None), ("import time; time.sleep(60)", "time")])
+def test_nothing_is_left_behind(tmp_path, monkeypatch, code, limit):
+    monkeypatch.setattr(sandbox.tempfile, "tempdir", str(tmp_path))
+    assert py(code, limits=Limits(seconds=1.5)).limit_hit == limit
+    assert list(tmp_path.iterdir()) == [] and str(tmp_path) not in open("/proc/self/mountinfo").read()
+
+
+@needs_gvisor
 def test_exit_code_and_stderr_are_reported():
     result = py("import sys; print('no', file=sys.stderr); sys.exit(3)")
     assert (result.exit_code, result.completed, result.stderr.strip()) == (3, True, "no")

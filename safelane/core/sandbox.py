@@ -16,6 +16,7 @@ perfect; a bug in gVisor itself or a hardware side channel is outside what this 
 """
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import os
@@ -210,7 +211,19 @@ def run(argv: list[str], *, workspace: Path | None = None, env: dict[str, str] |
         return SandboxResult(None if limit_hit else code, buffers[0].decode("utf-8", "replace"), stderr,
                              time.monotonic() - start, limit_hit)
     finally:
+        _unmount_below(base)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def _unmount_below(base: Path) -> None:
+    """gVisor can leave a mounted file in its state folder. Each one left behind would use up a
+    kernel mount and keep the folder from being deleted."""
+    with open("/proc/self/mountinfo") as f:
+        points = [line.split()[4] for line in f]
+    libc = ctypes.CDLL(None, use_errno=True)
+    for point in points:
+        if point.startswith(f"{base}/"):
+            libc.umount2(point.encode(), 2)  # MNT_DETACH: also works while something still holds it
 
 
 def _destroy(flags, name, proc) -> None:

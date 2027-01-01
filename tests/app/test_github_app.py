@@ -215,11 +215,9 @@ async def test_a_pr_far_over_githubs_diff_limit_is_read_in_full(hub):
 
 
 @needs_gvisor
-async def test_repository_tests_run_before_and_after(hub, monkeypatch):
-    import pytest_timeout
-    from pathlib import Path
+async def test_repository_tests_run_before_and_after(hub, monkeypatch, sandbox_site):
     monkeypatch.setenv("RUN_REPO_TESTS", "true")
-    monkeypatch.setattr(project, "install", lambda *a: (Path(pytest_timeout.__file__).parent, []))
+    monkeypatch.setattr(project, "install", lambda *a: (sandbox_site, []))
     check = await run_pr(hub, tests__test_calc_py="from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n")
     assert check["output"]["title"] == "Blocked"
     assert "Test gone or skipped: tests/test_calc.py::test_zero" in check["output"]["summary"]

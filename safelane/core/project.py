@@ -298,7 +298,8 @@ def _install(requirements: list[str], constraints: list[str], python: str, cache
         limits.write_text("\n".join(constraints) + "\n")
         env = {k: os.environ[k] for k in keep if k in os.environ} | {"HOME": tmp}
         command = [_uv(), "pip", "install", "--no-config", "--quiet", "--python", python, "--default-index", PYPI,
-                   "--cache-dir", str(cache / "uv")]
+                   "--cache-dir", str(cache / "uv"),
+                   "--compile-bytecode"]  # once here, instead of in every sandbox run
         command += ["--only-binary", ":all:", "--target", str(build), "-r", str(listing), "--constraint", str(limits)]
         try:
             done = subprocess.run(command + ["--dry-run"] * dry_run, cwd=tmp, env=env, capture_output=True, text=True,

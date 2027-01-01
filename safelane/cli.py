@@ -10,10 +10,10 @@ from pathlib import Path
 
 from safelane.ai.config import config_path, load_team, state_dir
 from safelane.ai.providers import ProviderError
-from safelane.core import sandbox
-from safelane.core.check import CheckResult, check, check_push
+from safelane.core import memory, sandbox
+from safelane.core.check import CheckResult, check, check_push, root
 from safelane.core.testrun import compare
-from safelane.core.workspace import hooks_dir
+from safelane.core.workspace import git, hooks_dir
 
 HOOK_MARK = "# installed by safelane"
 
@@ -70,22 +70,50 @@ def _test(args) -> int:
     except (RuntimeError, OSError, ValueError) as e:  # includes SandboxUnavailable
         print(f"Could not analyse: {e}", file=sys.stderr)
         return 2
+    m = r.replay
     if args.json:
         print(json.dumps({"verdict": r.verdict, "exit_code": r.exit_code, "base": r.base, "broken": r.broken, "dropped": r.dropped,
                           "flaky": sorted(r.flaky), "not_analysed": r.not_analysed, "notes": r.after.notes,
-                          "passed_before": len(r.before.passed), "passed_after": len(r.after.passed)}, indent=2))
+                          "passed_before": len(r.before.passed), "passed_after": len(r.after.passed), "remembered": m.checked,
+                          **{name: [g.test for g in getattr(m, name)] for name in ("returned", "forgotten", "stale")}}, indent=2))
         return r.exit_code
     print(f"SafeLane tests: {r.verdict.upper()}  (compared with {r.base})")
     print(f"  passed {len(r.before.passed)} -> {len(r.after.passed)}, failed {len(r.before.failed)} -> {len(r.after.failed)}")
+    for label, guards in (("came back", m.returned), ("forgotten", m.forgotten), ("outdated", m.stale)):
+        for g in guards[:20]:
+            print(_safe(f"  {label:9} {g.test}" + (f"  (remembered from: {g.note})" if g.note else "")))
     for label, names in (("broken", r.broken), ("dropped", r.dropped), ("flaky", sorted(r.flaky))):
         for name in names[:20]:
-            print(_safe(f"  {label:8} {name}"))
+            print(_safe(f"  {label:9} {name}"))
         if len(names) > 20:
-            print(f"  {label:8} ... and {len(names) - 20} more")
+            print(f"  {label:9} ... and {len(names) - 20} more")
     for reason in [f"not analysed: {x}" for x in r.not_analysed] + [f"note: {x}" for x in r.after.notes]:
         print(_safe(f"  {reason}"))
+    if m.checked:
+        print(f"  Checked {m.checked} remembered tests against this change.")
     print("  Ran the repository's own tests in the sandbox. Passing tests do not mean the change is secure.")
     return r.exit_code
+
+
+def _learn(args) -> int:
+    try:
+        repo = root(Path(args.path))
+        r = compare(repo, state_dir(), args.base, learn=True)
+        if r.exit_code:
+            print("Nothing was remembered: run `safelane test` and resolve what it reports first.", file=sys.stderr)
+            return r.exit_code
+        if not r.learned:
+            print("Nothing to remember: no changed test fails on the old code and passes on the new.")
+            return 0
+        note = args.note or git(repo, "log", "-1", "--format=%s").strip()
+        added = memory.write_store(repo, r.learned, _safe(note)[:200])
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"Could not learn: {e}", file=sys.stderr)
+        return 2
+    for g in r.learned:
+        print(_safe(f"  proves the fix: {g.test}"))
+    print(f"Remembered {added} new. Commit the {memory.FOLDER} folder to keep them for everyone.")
+    return 0
 
 
 def _doctor(args) -> int:
@@ -143,6 +171,11 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--json", action="store_true")
     t.add_argument("--accept-dropped", action="store_true", help="the listed tests were removed or skipped on purpose")
     t.set_defaults(run=_test)
+    n = commands.add_parser("learn", help="remember the tests that prove this change fixed something")
+    n.add_argument("path", nargs="?", default=".")
+    n.add_argument("--base", help="branch the change will merge into (default: detected)")
+    n.add_argument("--note", help="what was fixed (default: the last commit's subject)")
+    n.set_defaults(run=_learn)
     d = commands.add_parser("doctor", help="show what works on this machine")
     d.set_defaults(run=_doctor)
     h = commands.add_parser("install-hook", help="check every git push in this repository")

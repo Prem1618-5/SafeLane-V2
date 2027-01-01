@@ -31,11 +31,8 @@ def repo(tmp_path):
 
 
 @pytest.fixture
-def offline(monkeypatch):
-    """Use the pytest that runs these tests instead of downloading one."""
-    import pytest_timeout
-    site = Path(pytest_timeout.__file__).parent
-    monkeypatch.setattr(project, "install", lambda *a: (site, []))
+def offline(monkeypatch, sandbox_site):
+    monkeypatch.setattr(project, "install", lambda *a: (sandbox_site, []))
 
 
 def test_statuses_are_read_from_output():
@@ -123,10 +120,9 @@ def test_changing_test_names_are_not_called_dropped(repo, offline, tmp_path):
 
 
 @needs_gvisor
-def test_the_change_is_tested_not_an_installed_copy(repo, tmp_path, monkeypatch):
-    import pytest_timeout
+def test_the_change_is_tested_not_an_installed_copy(repo, tmp_path, monkeypatch, sandbox_site):
     site = tmp_path / "site"
-    shutil.copytree(Path(pytest_timeout.__file__).parent, site, symlinks=True, ignore=shutil.ignore_patterns("anthropic*", "uv*"))
+    shutil.copytree(sandbox_site, site)
     (site / "calc.py").write_text("def add(a, b):\n    return 'installed copy'\n")
     monkeypatch.setattr(project, "install", lambda *a: (site, []))
     (repo / "src").mkdir()

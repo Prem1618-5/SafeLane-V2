@@ -62,11 +62,11 @@ def snapshot(repo: Path, dest: Path) -> Snapshot:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target, follow_symlinks=False)
         snap.files += 1
-    _open_up(dest)
+    open_up(dest)
     return snap
 
 
-def _open_up(dest: Path) -> None:
+def open_up(dest: Path) -> None:
     """Let the sandbox's unprivileged user use the copy."""
     for path in (dest, *dest.rglob("*")):
         if os.geteuid() == 0:  # some tests change times or modes, which only an owner may do
@@ -119,7 +119,7 @@ def snapshot_commit(repo: Path, commit: str, dest: Path) -> Snapshot:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(body.decode("utf-8", "surrogateescape"))
         snap.files += 1
-    _open_up(dest)
+    open_up(dest)
     return snap
 
 

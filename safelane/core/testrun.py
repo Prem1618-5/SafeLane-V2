@@ -20,7 +20,7 @@ from pydantic import Field, field_validator
 from safelane.ai.context import Section, pack
 from safelane.ai.providers import ProviderError
 from safelane.ai.team import Answer, BudgetExceeded, Team
-from safelane.core import project as projects
+from safelane.core import memory, project as projects
 from safelane.core.check import find_base, root
 from safelane.core.sandbox import Limits, Mount, SandboxResult, run
 from safelane.core.workspace import git, snapshot, snapshot_commit
@@ -77,6 +77,8 @@ class Comparison:
     after: TestRun
     flaky: set[str] = field(default_factory=set)
     accept_dropped: bool = False  # a person said the removals are intended
+    replay: memory.Replay = field(default_factory=memory.Replay)
+    learned: list[memory.Guard] = field(default_factory=list)  # fail without this change, pass with it
 
     @property
     def broken(self) -> list[str]:
@@ -98,12 +100,16 @@ class Comparison:
             reasons.append("the two runs got different packages, so they cannot be compared fairly")
         if not self.after.passed and not reasons:
             reasons.append("after: no test passed, so nothing was confirmed")
+        reasons += [f"a remembered test cannot be run any more: {g.test}" for g in self.replay.unclear]
         return reasons
 
     @property
     def exit_code(self) -> int:
         # With an unreliable baseline a failure cannot be blamed on the change.
         fair = not self.before.problem and not self.after.problem and set(self.before.left_out) == set(self.after.left_out)
+        # A remembered test is compared with its own run on the old code, so it needs no other baseline.
+        if self.replay.returned or (self.replay.forgotten and not self.accept_dropped):
+            return 1
         if fair and (self.broken or (self.dropped and not self.accept_dropped)):
             return 1
         return 2 if self.not_analysed else 0
@@ -165,7 +171,8 @@ class Runner:
         best.setup = setup if best is out else Setup()
         return best
 
-    def run_once(self, source: Path, setup: Setup) -> TestRun:
+    def run_once(self, source: Path, setup: Setup, only: list[str] | None = None) -> TestRun:
+        """One run, of everything or of the `only` test files."""
         found = projects.read_project(source)
         try:
             python = projects.choose_python(found.requires_python)
@@ -181,7 +188,8 @@ class Runner:
             # tested as its published release instead of as this change.
             path = ["/meta", *(["/work/src"] if (source / "src").is_dir() else []), "/work", "/deps"]
             result = run([python, "-m", "pytest", "-vv", "--color=no", "--tb=short", "-p", "no:cacheprovider",
-                          "-o", "addopts=", "-o", "log_cli=false", f"--timeout={self.test_seconds}", "--continue-on-collection-errors"],
+                          "-o", "addopts=", "-o", "log_cli=false", f"--timeout={self.test_seconds}", "--continue-on-collection-errors", "--rootdir=/work",
+                          *(f"./{name}" for name in only or [])],
                          workspace=source, mounts=(Mount(deps, "/deps"), Mount(Path(meta), "/meta")), limits=self.limits,
                          hide_system_packages=True,
                          env={**setup.env, "PYTHONPATH": ":".join(path), "PYTHONDONTWRITEBYTECODE": "1", "CI": "1",
@@ -213,19 +221,22 @@ class Runner:
         return answer if answer.packages or answer.env else None
 
 
-def compare(repo: Path, cache: Path, base: str | None = None, team: Team | None = None, accept_dropped: bool = False) -> Comparison:
+def compare(repo: Path, cache: Path, base: str | None = None, team: Team | None = None, accept_dropped: bool = False,
+            learn: bool = False) -> Comparison:
     """Run the tests at the merge base and on the working copy."""
     repo = root(repo)
     start = git(repo, "merge-base", "--end-of-options", base or find_base(repo), "HEAD").strip()
-    return _compare(repo, start, None, cache, team, accept_dropped)
+    return _compare(repo, start, None, cache, team, accept_dropped, learn=learn)
 
 
-def compare_commits(repo: Path, start: str, commit: str, cache: Path) -> Comparison:
+def compare_commits(repo: Path, start: str, commit: str, cache: Path, guards: list[memory.Guard] | None = None,
+                    learn: bool = False) -> Comparison:
     """Run the tests at two commits. Works on a bare repository."""
-    return _compare(repo, start, commit, cache, None, False)
+    return _compare(repo, start, commit, cache, None, False, guards, learn)
 
 
-def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team | None, accept_dropped: bool) -> Comparison:
+def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team | None, accept_dropped: bool,
+             guards: list[memory.Guard] | None = None, learn: bool = False) -> Comparison:
     runner = Runner(cache, team)
     with tempfile.TemporaryDirectory(prefix="safelane-src-") as tmp:
         old, new = Path(tmp, "old"), Path(tmp, "new")
@@ -259,6 +270,14 @@ def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team
             if not old_again.problem and not new_again.problem:
                 again = Comparison(start[:12], old_again, new_again)
                 result.flaky = (set(result.broken) | set(result.dropped)) - set(again.broken) - set(again.dropped)
+        # The memory as it was before this change: a change cannot edit what it is checked against.
+        own, kept = memory.read_store(old), {g.key for g in memory.read_store(new)}
+        old_setup, new_setup = before.setup or Setup(), after.setup or Setup()
+        if guards or own:
+            result.replay = memory.replay(runner, [*own, *(guards or [])], old, new, old_setup, after, new_setup)
+            result.replay.forgotten = [g for g in own if g.key not in kept]
+        if learn and not after.problem:
+            result.learned = memory.learn(runner, old, new, old_setup, after, new_setup)
         if withheld:
             after.notes.append(f"likely secrets kept out of the sandbox: {', '.join(withheld[:5])}")
     return result
