@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,13 @@ from packaging.utils import canonicalize_name
 PYPI = "https://pypi.org/simple"
 DEV_NAME = re.compile(r"test|dev|^ci$|check", re.I)
 MAX_MANIFEST_BYTES = 5_000_000
+
+
+MAX_REQUIREMENTS = 400
+TOO_MANY = f"only the first {MAX_REQUIREMENTS} dependencies were read"
+MAX_INSTALL_BYTES = 4 * 1024**3
+INSTALL_SECONDS = 300  # for everything one test run installs
+KEEP_DAYS = 7
 
 
 class DependencyError(RuntimeError):
@@ -42,6 +50,12 @@ class Project:
     dev: list[str] = field(default_factory=list)
     locked: list[str] = field(default_factory=list)  # exact versions from a lock file
     notes: list[str] = field(default_factory=list)  # what was ignored, and why
+
+
+def _one_requirement(text: str) -> bool:
+    """True if this is exactly one plain requirement. A quoted value inside a marker can hide a
+    line break, and the next line could then be an installer option such as another index."""
+    return text.isprintable() and bool(re.match(r"[A-Za-z0-9]", text)) and " @ " not in text
 
 
 class _Reader:
@@ -70,8 +84,14 @@ class _Reader:
         if req.url:
             self.project.notes.append(f"{source}: ignored the link for {req.name}; using PyPI")
             req.url = None
-        if canonicalize_name(req.name) != canonicalize_name(self.project.name):
-            into.append(str(req))
+        text = str(req)
+        if not _one_requirement(text):
+            self.project.notes.append(f"{source}: ignored {raw[:80]!r}, it holds control characters")
+        elif len(self.project.runtime) + len(self.project.dev) >= MAX_REQUIREMENTS:
+            if TOO_MANY not in self.project.notes:
+                self.project.notes.append(TOO_MANY)
+        elif canonicalize_name(req.name) != canonicalize_name(self.project.name):
+            into.append(text)
 
     def requirements_file(self, name: str, into: list[str]) -> None:
         text = self.text(name)
@@ -225,21 +245,25 @@ def install(required: list[str], optional: list[str], locked: list[str], python:
     had to be left out. Raises if a required one cannot be installed."""
     required = sorted(set(required))
     optional = [x for x in dict.fromkeys(optional) if x not in required]  # in order of importance
+    deadline = time.monotonic() + INSTALL_SECONDS
+    _evict(cache / "deps")
     for constraints in ([locked, []] if locked else [[]]):
         try:
-            return _install([*required, *optional], constraints, python, cache), []
+            return _install([*required, *optional], constraints, python, cache, deadline), []
         except DependencyError as e:
             error = e
     if not optional:
         raise error
-    _install(required, [], python, cache)  # raises if these are the problem
+    _install(required, [], python, cache, deadline)  # raises if these are the problem
     kept: list[str] = []
 
     def keep_what_fits(items: list[str]) -> None:
         try:
-            _install([*required, *kept, *items], [], python, cache, dry_run=True)
+            _install([*required, *kept, *items], [], python, cache, deadline, dry_run=True)
             kept.extend(items)
         except DependencyError:
+            if time.monotonic() > deadline:
+                raise
             if len(items) > 1:
                 half = len(items) // 2
                 keep_what_fits(items[:half])
@@ -251,12 +275,16 @@ def install(required: list[str], optional: list[str], locked: list[str], python:
     relaxed = {canonicalize_name(r.name): r.name for x in optional if x not in kept and (r := Requirement(x))}
     keep_what_fits([name for key, name in relaxed.items() if key not in have])
     have = {canonicalize_name(Requirement(x).name) for x in (*required, *kept)}
-    return _install([*required, *kept], [], python, cache), sorted(name for key, name in relaxed.items() if key not in have)
+    return _install([*required, *kept], [], python, cache, deadline), sorted(name for key, name in relaxed.items() if key not in have)
 
 
-def _install(requirements: list[str], constraints: list[str], python: str, cache: Path,
-             dry_run: bool = False, timeout: float = 300) -> Path:
-    key = hashlib.sha256("\n".join([os.path.basename(python), *sorted(requirements), "--", *sorted(constraints)]).encode()).hexdigest()[:32]
+def _install(requirements: list[str], constraints: list[str], python: str, cache: Path, deadline: float,
+             dry_run: bool = False) -> Path:
+    for line in (*requirements, *constraints):  # the last gate before the installer reads them
+        if not _one_requirement(line):
+            raise DependencyError(f"Refused an unusual requirement: {line[:80]!r}")
+    # The date is part of the key: a copy from last week must not be compared with today's releases.
+    key = hashlib.sha256("\n".join([time.strftime("%Y-%m-%d", time.gmtime()), os.path.basename(python), *sorted(requirements), "--", *sorted(constraints)]).encode()).hexdigest()[:32]
     target = cache / "deps" / key
     if target.is_dir():
         return target
@@ -273,19 +301,32 @@ def _install(requirements: list[str], constraints: list[str], python: str, cache
                    "--cache-dir", str(cache / "uv")]
         command += ["--only-binary", ":all:", "--target", str(build), "-r", str(listing), "--constraint", str(limits)]
         try:
-            done = subprocess.run(command + ["--dry-run"] * dry_run, cwd=tmp, env=env, capture_output=True, text=True, timeout=timeout)
+            done = subprocess.run(command + ["--dry-run"] * dry_run, cwd=tmp, env=env, capture_output=True, text=True,
+                                  timeout=max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired as e:
-            raise DependencyError(f"Installing dependencies took longer than {timeout:.0f} s.") from e
+            raise DependencyError(f"Installing dependencies took longer than {INSTALL_SECONDS} s.") from e
         if done.returncode:
             raise DependencyError("Dependencies could not be installed: " + " ".join(done.stderr.split())[-400:])
         if not dry_run:
             build.mkdir(exist_ok=True)
+            if sum(f.lstat().st_size for f in build.rglob("*")) > MAX_INSTALL_BYTES:
+                raise DependencyError("The dependencies are too large to install.")
             try:
                 build.rename(target)
             except OSError:  # another run finished first
                 if not target.is_dir():
                     raise
     return target
+
+
+def _evict(folder: Path) -> None:
+    """Drop installs from earlier days; uv keeps its own download cache, so they come back quickly."""
+    for old in folder.glob("*") if folder.is_dir() else ():
+        try:
+            if time.time() - old.stat().st_mtime > KEEP_DAYS * 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _uv() -> str:
@@ -311,10 +352,12 @@ def missing_packages(output: str, source: Path) -> list[str]:
     """Packages for modules the tests could not import. The project's own modules are not
     looked up on PyPI, where a stranger could have registered the same name."""
     names = re.findall(r"(?:No module named|Failed to import filter module) '([A-Za-z_][\w.]*)'", output)
-    found = set()
+    found, own = set(), set()
+    for folder, folders, files in os.walk(source):  # anywhere: repositories may hold several packages
+        own.update(folders)
+        own.update(f.removesuffix(".py") for f in files if f.endswith(".py"))
     for name in names:
         top = name.split(".")[0]
-        own = any((folder / top).is_dir() or (folder / f"{top}.py").is_file() for folder in (source, source / "src", source / "tests"))
-        if not own and top not in sys.stdlib_module_names:
+        if top not in own and top not in sys.stdlib_module_names:
             found.add(PROVIDES.get(top, top.replace("_", "-")))
     return sorted(found)[:10]

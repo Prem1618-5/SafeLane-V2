@@ -1,4 +1,5 @@
 """Reading and installing for a repository that may be hostile. Nothing in it may run on the host."""
+import json
 import subprocess
 from pathlib import Path
 
@@ -36,6 +37,22 @@ def test_the_repository_cannot_choose_where_code_comes_from(tmp_path):
         "./local.whl", "named @ https://evil.example/named.whl", "ok>=1"])}))
     assert p.runtime == ["named", "ok>=1"]
     assert "evil" not in " ".join(p.runtime) and len(p.notes) == 9
+
+
+def test_a_line_break_in_a_marker_cannot_add_an_installer_option(tmp_path, installer):
+    hidden = 'six; platform_machine != "a\\x22\\n--option\\n#"'
+    p = read_project(make(tmp_path, {"pyproject.toml": f"[project]\ndependencies = [{json.dumps(hidden)}]\n"}))
+    assert p.runtime == [] and "control characters" in p.notes[0]
+    with pytest.raises(DependencyError, match="Refused"):
+        project.install(["six\n--option"], [], [], "/usr/bin/python3.12", tmp_path)
+    with pytest.raises(DependencyError, match="Refused"):
+        project._install(["six"], ["-e /x"], "/usr/bin/python3.12", tmp_path, 1e12)
+    assert all("--option" not in line for _, _, lines in installer[0] for line in lines)
+
+
+def test_a_flood_of_dependencies_is_capped(tmp_path):
+    p = read_project(make(tmp_path, {"requirements-dev.txt": "\n".join(f"p{i}" for i in range(5000))}))
+    assert len(p.dev) == project.MAX_REQUIREMENTS and project.TOO_MANY in p.notes
 
 
 def test_setup_py_is_never_executed(tmp_path):
@@ -83,8 +100,8 @@ version = "1"
 
 
 def test_missing_modules_become_packages_but_never_the_projects_own(tmp_path):
-    make(tmp_path, {"mine/__init__.py": "", "src/lib.py": ""})
-    text = "".join(f"ModuleNotFoundError: No module named '{m}'\n" for m in ("yaml", "trio.testing", "mine.x", "lib", "json"))
+    make(tmp_path, {"mine/__init__.py": "", "src/lib.py": "", "packages/a/deep/__init__.py": ""})
+    text = "".join(f"ModuleNotFoundError: No module named '{m}'\n" for m in ("yaml", "trio.testing", "mine.x", "lib", "json", "deep"))
     assert missing_packages(text, tmp_path) == ["pyyaml", "trio"]
 
 

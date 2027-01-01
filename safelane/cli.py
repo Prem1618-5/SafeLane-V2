@@ -150,4 +150,8 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("--ai", action="store_true")
     h.set_defaults(run=_install_hook)
     args = parser.parse_args(argv)
-    return args.run(args)
+    try:
+        return args.run(args)
+    except Exception as e:  # Python would exit with 1, which here means "blocked"
+        print(f"Could not analyse: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2

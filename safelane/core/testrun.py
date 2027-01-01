@@ -26,8 +26,10 @@ from safelane.core.sandbox import Limits, Mount, SandboxResult, run
 from safelane.core.workspace import git, snapshot, snapshot_commit
 
 LIMITS = Limits(seconds=300, memory_mb=2048, processes=512, output_bytes=50_000_000, tmp_mb=256)
-LINE = re.compile(r"^(\S.*?::.*?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b", re.M)
+STATUS = re.compile(r" (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
 SUMMARY_ERROR = re.compile(r"^ERROR (\S+?)(?: - .*)?$", re.M)
+SECTION = re.compile(r"^=+ (?:FAILURES|ERRORS|PASSES|warnings summary|short test summary info|.* in [\d.]+s.*) =+$")
+FINAL = re.compile(r"^=+ (.{0,300}) in [\d.]+s.{0,40}=+$", re.M)
 PACKAGE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,60}[A-Za-z0-9])?")
 RESERVED_ENV = re.compile(r"(?:PATH|HOME|PYTHON.*|LD_.*|PYTEST.*)")
 
@@ -64,6 +66,7 @@ class TestRun:
     output: str = ""  # the end of it, for people and models
     output_all: str = ""
     failed_to_install: bool = False
+    left_out: list[str] = field(default_factory=list)  # packages that could not be installed
     setup: "Setup | None" = None  # what was added to make it start
 
 
@@ -88,6 +91,11 @@ class Comparison:
     @property
     def not_analysed(self) -> list[str]:
         reasons = [f"{label}: {r.problem}" for label, r in (("before", self.before), ("after", self.after)) if r.problem]
+        unread = sorted(x for x in self.after.failed & self.before.failed if "::" not in x)
+        if unread:
+            reasons.append(f"{len(unread)} test files could not be loaded, before or after, e.g. {unread[0]}")
+        if set(self.before.left_out) != set(self.after.left_out):
+            reasons.append("the two runs got different packages, so they cannot be compared fairly")
         if not self.after.passed and not reasons:
             reasons.append("after: no test passed, so nothing was confirmed")
         return reasons
@@ -95,7 +103,8 @@ class Comparison:
     @property
     def exit_code(self) -> int:
         # With an unreliable baseline a failure cannot be blamed on the change.
-        if (self.broken or (self.dropped and not self.accept_dropped)) and not self.before.problem and not self.after.problem:
+        fair = not self.before.problem and not self.after.problem and set(self.before.left_out) == set(self.after.left_out)
+        if fair and (self.broken or (self.dropped and not self.accept_dropped)):
             return 1
         return 2 if self.not_analysed else 0
 
@@ -107,16 +116,29 @@ class Comparison:
 def parse(result: SandboxResult) -> TestRun:
     text = result.stdout + result.stderr
     out = TestRun(output=text[-6000:], output_all=text)
-    for name, status in LINE.findall(result.stdout):
-        {"PASSED": out.passed, "XPASS": out.passed, "FAILED": out.failed, "ERROR": out.failed}.get(status, out.other).add(name)
+    passed_lines = 0
+    for line in result.stdout.split("\n"):
+        if SECTION.match(line[:400]):
+            break  # below here is captured output, which can contain anything
+        found = STATUS.search(line) if "::" in line and not line[:1].isspace() else None
+        if found and "::" in (name := line[:found.start()]):
+            status = found.group(1)
+            passed_lines += status == "PASSED"
+            {"PASSED": out.passed, "XPASS": out.passed, "FAILED": out.failed, "ERROR": out.failed}.get(status, out.other).add(name)
     out.failed |= set(SUMMARY_ERROR.findall(result.stdout))  # files that could not even be imported
     out.passed -= out.failed  # a test can pass and then fail while cleaning up
     if not result.completed:
         out.problem = f"the run was stopped ({result.limit_hit} limit)" if result.limit_hit else f"the run crashed (code {result.exit_code})"
     elif result.exit_code == 5 or (result.exit_code == 0 and not out.passed | out.failed | out.other):
         out.problem = "no tests were found"
-    elif result.exit_code != 0 and not out.failed:
-        out.problem = f"pytest could not start (code {result.exit_code}): {_last_line(out.output)}"
+    elif result.exit_code not in (0, 1) or (result.exit_code == 1 and not out.failed):
+        out.problem = f"pytest stopped early (code {result.exit_code}): {_last_line(out.output)}"
+    if not out.problem:
+        # Cross-check with pytest's own totals, in case a plugin or setting changed the format.
+        final = FINAL.findall(result.stdout[-4000:])
+        total = re.search(r"\b(\d+) passed", final[-1]) if final else None
+        if not final or (int(total.group(1)) if total else 0) != passed_lines:
+            out.problem = "the results could not be read reliably"
     return out
 
 
@@ -143,7 +165,7 @@ class Runner:
         best.setup = setup if best is out else Setup()
         return best
 
-    def run_once(self, source: Path, setup: Setup, only: list[str] | None = None) -> TestRun:
+    def run_once(self, source: Path, setup: Setup) -> TestRun:
         found = projects.read_project(source)
         try:
             python = projects.choose_python(found.requires_python)
@@ -155,15 +177,17 @@ class Runner:
             found.notes.append(f"not installable, left out: {', '.join(left_out[:8])}")
         with tempfile.TemporaryDirectory(prefix="safelane-meta-") as meta:
             _metadata(Path(meta), found)
-            path = ["/deps", "/meta", "/work", *(["/work/src"] if (source / "src").is_dir() else [])]
+            # The repository first: otherwise a project that pytest itself depends on would be
+            # tested as its published release instead of as this change.
+            path = ["/meta", *(["/work/src"] if (source / "src").is_dir() else []), "/work", "/deps"]
             result = run([python, "-m", "pytest", "-vv", "--color=no", "--tb=short", "-p", "no:cacheprovider",
-                          "-o", "addopts=", f"--timeout={self.test_seconds}", "--continue-on-collection-errors", *(only or [])],
+                          "-o", "addopts=", "-o", "log_cli=false", f"--timeout={self.test_seconds}", "--continue-on-collection-errors"],
                          workspace=source, mounts=(Mount(deps, "/deps"), Mount(Path(meta), "/meta")), limits=self.limits,
                          hide_system_packages=True,
                          env={**setup.env, "PYTHONPATH": ":".join(path), "PYTHONDONTWRITEBYTECODE": "1", "CI": "1",
                               "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
         out = parse(result)
-        out.notes = found.notes
+        out.notes, out.left_out = found.notes, left_out
         return out
 
     def suggest(self, source: Path, failed: TestRun) -> Setup | None:
@@ -218,10 +242,14 @@ def compare(repo: Path, cache: Path, base: str | None = None, team: Team | None 
         result = Comparison(start[:12], before, after, accept_dropped=accept_dropped)
         if result.before.problem == "no tests were found":
             result.before.problem = None  # a change may add the first tests
-        suspects = result.broken
-        if suspects and not result.not_analysed and len(suspects) <= 50:
-            again = runner.run_once(new, after.setup or Setup(), [s for s in suspects if "::" in s] or None)
-            result.flaky = set(suspects) & again.passed
+        if result.exit_code == 1:
+            # Run everything again, both sides, and keep only what goes wrong twice. Not just the
+            # suspects: a test broken by another test's leftovers passes when it runs alone.
+            with ThreadPoolExecutor(2) as pool:
+                old_again, new_again = pool.map(lambda x: runner.run_once(*x), ((old, before.setup or Setup()), (new, after.setup or Setup())))
+            if not old_again.problem and not new_again.problem:
+                again = Comparison(start[:12], old_again, new_again)
+                result.flaky = (set(result.broken) | set(result.dropped)) - set(again.broken) - set(again.dropped)
         if withheld:
             after.notes.append(f"likely secrets kept out of the sandbox: {', '.join(withheld[:5])}")
     return result

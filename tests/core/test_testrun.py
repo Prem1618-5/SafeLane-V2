@@ -1,5 +1,7 @@
 import shutil
 import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
@@ -32,21 +34,23 @@ def repo(tmp_path):
 def offline(monkeypatch):
     """Use the pytest that runs these tests instead of downloading one."""
     import pytest_timeout
-    from pathlib import Path
     site = Path(pytest_timeout.__file__).parent
     monkeypatch.setattr(project, "install", lambda *a: (site, []))
 
 
 def test_statuses_are_read_from_output():
     text = ("tests/a.py::test_x[a b] PASSED [ 10%]\ntests/a.py::test_y FAILED [ 20%]\ntests/a.py::test_z SKIPPED (why) [ 30%]\n"
-            "tests/a.py::test_t PASSED [ 40%]\ntests/a.py::test_t ERROR [ 40%]\nERROR tests/b.py - ImportError: x\n")
+            "tests/a.py::test_t PASSED [ 40%]\ntests/a.py::test_t ERROR [ 40%]\n=== FAILURES ===\nfake.py::x PASSED\n"
+            "ERROR tests/b.py - ImportError: x\n=== 1 failed, 2 passed, 1 skipped, 2 errors in 0.10s ===\n")
     r = parse(SandboxResult(1, text, "", 1))
     assert (r.passed, r.failed, r.other, r.problem) == (
         {"tests/a.py::test_x[a b]"}, {"tests/a.py::test_y", "tests/a.py::test_t", "tests/b.py"}, {"tests/a.py::test_z"}, None)
 
 
 @pytest.mark.parametrize("result", [SandboxResult(None, "a.py::t PASSED [1%]", "", 1, "time"), SandboxResult(5, "", "", 1), SandboxResult(0, "", "", 1),
-                                    SandboxResult(4, "", "usage", 1), SandboxResult(1, "", "boom", 1), SandboxResult(139, "", "", 1)])
+                                    SandboxResult(4, "", "usage", 1), SandboxResult(1, "", "boom", 1), SandboxResult(139, "", "", 1),
+                                    SandboxResult(0, "a.py::t PASSED\n=== 2 passed in 0.1s ===\n", "", 1),  # totals disagree
+                                    SandboxResult(3, "a.py::t PASSED\na.py::u FAILED\n=== 1 passed in 0.1s ===\n", "", 1)])
 def test_incomplete_runs_are_problems(result):
     assert parse(result).problem
 
@@ -57,7 +61,7 @@ def compared(before, after, **kw):
 
 @pytest.mark.parametrize("before,after,code", [
     ({"passed": {"a"}}, {"passed": {"a", "b"}}, 0),
-    ({"passed": {"a"}, "failed": {"old"}}, {"passed": {"a"}, "failed": {"old"}}, 0),  # already broken
+    ({"passed": {"a"}, "failed": {"t.py::old"}}, {"passed": {"a"}, "failed": {"t.py::old"}}, 0),  # already broken
     ({"passed": {"a", "b"}}, {"passed": {"a"}, "failed": {"b"}}, 1),
     ({"passed": {"a", "b"}}, {"passed": {"a"}}, 1),  # deleted
     ({"passed": {"a", "b"}}, {"passed": {"a"}, "other": {"b"}}, 1),  # skipped
@@ -65,6 +69,8 @@ def compared(before, after, **kw):
     ({"passed": {"a"}}, {"passed": {"a"}, "problem": "x"}, 2),
     ({"passed": {"a"}, "problem": "x"}, {"passed": {"a"}, "failed": {"b"}}, 2),
     ({}, {}, 2),
+    ({"passed": {"a"}, "failed": {"x.py"}}, {"passed": {"a"}, "failed": {"x.py"}}, 2),  # never loaded
+    ({"passed": {"a"}, "left_out": ["p"]}, {"passed": set(), "failed": {"a"}}, 2),  # different packages
 ])
 def test_verdicts(before, after, code):
     assert compared(before, after).exit_code == code
@@ -91,6 +97,46 @@ def test_broken_and_dropped_tests_block(repo, offline, tmp_path, capsys):
     result = compare(repo, tmp_path)
     assert result.broken == ["tests/test_calc.py::test_negative"] and result.dropped == ["tests/test_calc.py::test_small"]
     assert result.exit_code == 1
+
+
+def test_reading_results_stays_fast():
+    start = time.monotonic()
+    parse(SandboxResult(1, "::" * 2_000_000 + "\n" + "a::b " * 400_000, "", 1))
+    assert time.monotonic() - start < 3
+
+
+@needs_gvisor
+def test_breakage_from_shared_state_is_not_called_flaky(repo, offline, tmp_path):
+    (repo / "tests/test_a.py").write_text("import calc\n\ndef test_first():\n    calc.add = None\n")
+    (repo / "tests/test_calc.py").write_text("import calc\n\ndef test_small():\n    assert calc.add(1, 2) == 3\n")
+    assert compare(repo, tmp_path).broken == ["tests/test_calc.py::test_small"]
+
+
+@needs_gvisor
+def test_changing_test_names_are_not_called_dropped(repo, offline, tmp_path):
+    (repo / "tests/test_id.py").write_text("import pytest, time\n\n@pytest.mark.parametrize('x', [1], ids=[str(time.time_ns())])\ndef test_t(x):\n    pass\n")
+    commit(repo, "x.txt", "")
+    run_git(repo, "branch", "-f", "main")
+    (repo / "x.txt").write_text("y")
+    result = compare(repo, tmp_path)
+    assert result.exit_code == 0 and len(result.flaky) == 1
+
+
+@needs_gvisor
+def test_the_change_is_tested_not_an_installed_copy(repo, tmp_path, monkeypatch):
+    import pytest_timeout
+    site = tmp_path / "site"
+    shutil.copytree(Path(pytest_timeout.__file__).parent, site, symlinks=True, ignore=shutil.ignore_patterns("anthropic*", "uv*"))
+    (site / "calc.py").write_text("def add(a, b):\n    return 'installed copy'\n")
+    monkeypatch.setattr(project, "install", lambda *a: (site, []))
+    (repo / "src").mkdir()
+    (repo / "calc.py").rename(repo / "src/calc.py")
+    assert len(Runner(tmp_path).run_once(repo, Setup()).passed) == 2
+
+
+def test_an_unexpected_crash_is_not_reported_as_blocked(repo, monkeypatch):
+    monkeypatch.setattr(cli, "compare", lambda *a: 1 / 0)
+    assert cli.main(["test", str(repo)]) == 2
 
 
 @needs_gvisor
@@ -155,6 +201,22 @@ def test_model_suggestion_sees_files_but_not_links(repo, tmp_path):
     model = Model({"packages": ["trio"], "env": {"APP_MODE": "test"}})
     assert Runner(tmp_path, Team(model)).suggest(repo, TestRun(output="boom")).packages == ["trio"]
     assert "PRIVATE" not in model.prompts[0] and "boom" in model.prompts[0]
+
+
+def test_a_link_below_a_link_is_not_written(repo, tmp_path):
+    outside, dest = tmp_path / "outside", tmp_path / "dest"
+    outside.mkdir()
+    dest.mkdir()
+
+    def store(kind, data):
+        return subprocess.run(["git", "-C", str(repo), "hash-object", "-t", kind, "--literally", "-w", "--stdin"], input=data,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    link, inner = store("blob", str(outside).encode()), store("blob", b"x")
+    below = store("tree", b"120000 b\0" + bytes.fromhex(inner))
+    top = store("tree", b"120000 a\0" + bytes.fromhex(link) + b"40000 a\0" + bytes.fromhex(below))
+    snapshot_commit(repo, top, dest)
+    assert list(outside.iterdir()) == []
 
 
 def test_commit_snapshot_ignores_attributes_and_the_working_copy(repo, tmp_path):

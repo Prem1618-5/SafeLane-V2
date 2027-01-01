@@ -12,6 +12,7 @@ from safelane.core.sandbox import GUEST_UID
 
 SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*",
                 ".netrc", ".npmrc", ".pypirc", "credentials.json", "service-account*.json")
+MAX_SNAPSHOT_BYTES = 1024**3
 SAFE_NAMES = (".env.example", ".env.sample", ".env.template")
 
 
@@ -22,11 +23,16 @@ class Snapshot:
     withheld: list[str] = field(default_factory=list)  # likely secrets, never copied
 
 
+def _git_env() -> dict[str, str]:
+    # In a partial clone, reading an object can otherwise contact the remote.
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+
 def git(repo: Path, *args: str) -> str:
     """Run git without letting the repository's own config run programs."""
     done = subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-        capture_output=True)
+        capture_output=True, env=_git_env())
     if done.returncode:
         raise RuntimeError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:300]}")
     # Not text=True: that turns a lone carriage return into a newline, and the text after it
@@ -72,10 +78,10 @@ def _open_up(dest: Path) -> None:
 def snapshot_commit(repo: Path, commit: str, dest: Path) -> Snapshot:
     """Write one commit's files. Read from the object store, so no checkout, filter, hook or
     export rule from the repository takes part."""
-    snap, links, wanted = Snapshot(dest), [], []
-    for entry in filter(None, git(repo, "ls-tree", "-r", "-z", commit).split("\0")):
+    snap, links, wanted, total = Snapshot(dest), [], [], 0
+    for entry in filter(None, git(repo, "ls-tree", "-r", "-l", "-z", commit).split("\0")):
         meta, name = entry.split("\t", 1)
-        mode, kind, sha = meta.split()
+        mode, kind, sha, size = meta.split()
         parts = Path(name).parts
         if kind != "blob" or Path(name).is_absolute() or ".." in parts or ".git" in parts:
             continue
@@ -83,12 +89,20 @@ def snapshot_commit(repo: Path, commit: str, dest: Path) -> Snapshot:
             snap.withheld.append(name)
         else:
             wanted.append((mode, sha, name))
+            total += int(size)
+    if total > MAX_SNAPSHOT_BYTES:
+        raise RuntimeError("The repository is too large to copy into the sandbox.")
     done = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], input="".join(f"{s}\n" for _, s, _ in wanted).encode(),
-                          capture_output=True, check=True)
+                          capture_output=True, env=_git_env())
+    if done.returncode:
+        raise RuntimeError("git could not read every file of the base commit.")
     data, at = done.stdout, 0
     for mode, _, name in wanted:
         end = data.index(b"\n", at)
-        size = int(data[at:end].split()[2])
+        header = data[at:end].split()
+        if len(header) != 3 or not header[2].isdigit():
+            raise RuntimeError(f"git could not read {name} from the base commit.")
+        size = int(header[2])
         body, at = data[end + 1:end + 1 + size], end + 2 + size
         if mode == "120000":
             links.append((name, body))
@@ -100,6 +114,8 @@ def snapshot_commit(repo: Path, commit: str, dest: Path) -> Snapshot:
         snap.files += 1
     for name, body in links:  # last, so no file can be written through a link
         target = dest / name
+        if not target.parent.resolve().is_relative_to(dest.resolve()):  # a malformed tree: a link below a link
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(body.decode("utf-8", "surrogateescape"))
         snap.files += 1
