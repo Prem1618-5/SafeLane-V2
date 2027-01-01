@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy import String, Integer, DateTime, Boolean, Text, select, UniqueConstraint
+from sqlalchemy import BigInteger, String, Integer, DateTime, Boolean, Text, select, update, UniqueConstraint
 
 logger = logging.getLogger('safelane.platform')
 
@@ -55,14 +55,19 @@ class User(Base):
 
 
 # ── Registration (connected repository) ──
+# Rows without an installation_id come from v2, where any user could register any repository.
+# They keep their history but are never shown or analysed again.
 
 class Registration(Base):
     __tablename__ = "registrations"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # v2 only
+    github_repo_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    installation_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    gate_status: Mapped[str] = mapped_column(String, nullable=True)  # does the check hold merges?
     owner: Mapped[str] = mapped_column(String, nullable=False)
     repo: Mapped[str] = mapped_column(String, nullable=False)
-    encrypted_token: Mapped[str] = mapped_column(String, nullable=False)
+    encrypted_token: Mapped[str] = mapped_column(String, nullable=False, default="")  # v2 only
     orchestrator_url: Mapped[str] = mapped_column(String, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -92,6 +97,8 @@ class AnalysisRecord(Base):
     rollback_playbook: Mapped[str] = mapped_column(Text, nullable=True)
     evidence_json: Mapped[str] = mapped_column(Text, nullable=True)
     security_findings_json: Mapped[str] = mapped_column(Text, nullable=True)
+    tests_json: Mapped[str] = mapped_column(Text, nullable=True)
+    accepted_by: Mapped[str] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -111,6 +118,26 @@ class PullRequestRecord(Base):
     author: Mapped[str] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+# ── Job (one analysis of one commit) ──
+
+class Job(Base):
+    __tablename__ = "jobs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    delivery_id: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    repo_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    head_sha: Mapped[str] = mapped_column(String, nullable=False)
+    base_ref: Mapped[str] = mapped_column(String, nullable=False)
+    check_name: Mapped[str] = mapped_column(String, nullable=False)
+    check_run_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # ── Activity Event ──
@@ -167,57 +194,62 @@ async def get_user_by_github_id(github_id: int) -> User | None:
 
 # ── Registration CRUD ──
 
-async def get_registration(owner: str, repo: str) -> Registration | None:
-    async with async_session() as session:
-        result = await session.execute(
-            select(Registration).where(
-                Registration.owner == owner,
-                Registration.repo == repo,
-                Registration.is_active == True,
-            )
-        )
-        return result.scalars().first()
+async def upsert_app_repo(installation_id: int, github_repo_id: int, owner: str, repo: str) -> Registration:
+    """Record a repository the App is installed on. GitHub's id is the key, so a rename or a
+    transfer updates the row, and a new repository under an old name does not inherit its history."""
+    values = {"installation_id": installation_id, "owner": owner, "repo": repo, "is_active": True}
+    for attempt in range(2):
+        async with async_session() as session:
+            reg = (await session.execute(select(Registration).where(Registration.github_repo_id == github_repo_id))).scalars().first()
+            if not reg:
+                reg = Registration(github_repo_id=github_repo_id)
+                session.add(reg)
+            for name, value in values.items():
+                setattr(reg, name, value)
+            try:
+                await session.commit()
+            except IntegrityError:  # a second event inserted it first
+                if attempt:
+                    raise
+                continue
+            await session.refresh(reg)
+            return reg
 
 
-async def create_registration(**kwargs) -> Registration:
+async def deactivate_app_repos(installation_id: int, github_repo_ids: list[int] | None = None) -> None:
     async with async_session() as session:
-        reg = Registration(**kwargs)
-        session.add(reg)
+        query = update(Registration).where(Registration.installation_id == installation_id)
+        if github_repo_ids is not None:
+            query = query.where(Registration.github_repo_id.in_(github_repo_ids))
+        await session.execute(query.values(is_active=False))
         await session.commit()
-        await session.refresh(reg)
-        return reg
 
 
-async def list_registrations(user_id: int) -> list[Registration]:
+async def list_app_repos(github_repo_ids: set[int]) -> list[Registration]:
     async with async_session() as session:
-        result = await session.execute(select(Registration).where(Registration.user_id == user_id))
+        result = await session.execute(select(Registration).where(
+            Registration.github_repo_id.in_(github_repo_ids), Registration.is_active == True).order_by(Registration.id))
         return list(result.scalars().all())
+
+
+async def set_gate_status(reg_id: int, status: str) -> None:
+    async with async_session() as session:
+        await session.execute(update(Registration).where(Registration.id == reg_id).values(gate_status=status))
+        await session.commit()
+
+
+async def mark_accepted(registration_id: int, pr_number: int, head_sha: str, who: str) -> None:
+    async with async_session() as session:
+        await session.execute(update(AnalysisRecord).where(
+            AnalysisRecord.registration_id == registration_id, AnalysisRecord.pr_number == pr_number,
+            AnalysisRecord.head_sha == head_sha).values(accepted_by=who))
+        await session.commit()
 
 
 async def get_registration_by_id(reg_id: int) -> Registration | None:
     async with async_session() as session:
         result = await session.execute(select(Registration).where(Registration.id == reg_id))
         return result.scalars().first()
-
-
-async def update_registration_sync(reg_id: int, error: str | None = None):
-    async with async_session() as session:
-        result = await session.execute(select(Registration).where(Registration.id == reg_id))
-        reg = result.scalars().first()
-        if reg:
-            reg.last_synced_at = datetime.now(timezone.utc)
-            reg.sync_error = error
-            await session.commit()
-
-
-async def set_registration_inactive(reg_id: int):
-    """Mark a registration as inactive (e.g. when GitHub returns 404)."""
-    async with async_session() as session:
-        result = await session.execute(select(Registration).where(Registration.id == reg_id))
-        reg = result.scalars().first()
-        if reg:
-            reg.is_active = False
-            await session.commit()
 
 
 # ── Analysis Record CRUD ──
@@ -227,15 +259,19 @@ async def save_analysis_record(
     pr_number: int,
     head_sha: str | None,
     report,
+    tests: dict | None = None,
+    decision: str | None = None,
 ) -> AnalysisRecord:
     """Store the analysis for a commit, replacing an earlier result for the same commit."""
     values = dict(
         confidence_score=report.confidence_score,
-        decision=report.decision,
+        decision=decision or report.decision,
         risk_brief=report.risk_brief,
         rollback_playbook=report.rollback_playbook,
         evidence_json=json.dumps([er.model_dump() for er in report.evidence_results]),
         security_findings_json=json.dumps([sf.model_dump() for sf in report.security_findings]),
+        tests_json=json.dumps(tests) if tests else None,
+        accepted_by=None,
     )
     async with async_session() as session:
         record = None
@@ -280,23 +316,6 @@ async def get_analysis_by_pr(registration_id: int, pr_number: int) -> AnalysisRe
         return result.scalars().first()
 
 
-async def get_analysis_by_sha(registration_id: int, pr_number: int, head_sha: str) -> AnalysisRecord | None:
-    """Check if an analysis already exists for this exact (registration, PR, SHA) triplet.
-    Used to skip re-analysis of unchanged PRs/commits during sync."""
-    if not head_sha:
-        return None
-    async with async_session() as session:
-        result = await session.execute(
-            select(AnalysisRecord)
-            .where(
-                AnalysisRecord.registration_id == registration_id,
-                AnalysisRecord.pr_number == pr_number,
-                AnalysisRecord.head_sha == head_sha,
-            )
-        )
-        return result.scalars().first()
-
-
 # ── Pull Request Record CRUD ──
 
 async def save_pr_record(**kwargs) -> PullRequestRecord:
@@ -324,6 +343,12 @@ async def save_pr_record(**kwargs) -> PullRequestRecord:
                 continue
             await session.refresh(record)
             return record
+
+
+async def get_pr_record(registration_id: int, pr_number: int) -> PullRequestRecord | None:
+    async with async_session() as session:
+        return (await session.execute(select(PullRequestRecord).where(
+            PullRequestRecord.registration_id == registration_id, PullRequestRecord.pr_number == pr_number))).scalars().first()
 
 
 async def get_pr_records(registration_id: int, limit: int = 20) -> list[PullRequestRecord]:

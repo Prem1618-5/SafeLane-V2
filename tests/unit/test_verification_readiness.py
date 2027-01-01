@@ -1,13 +1,11 @@
 import pytest
-from httpx import HTTPError, Response
-from unittest.mock import patch, AsyncMock
 from safelane.contracts import AnalysisRequest, RepoContext
 from safelane.evidence.verification_readiness import run
 
 
 @pytest.fixture
 def repo_context():
-    return RepoContext(owner="test", repo="testrepo", gh_token="valid_token")
+    return RepoContext(owner="test", repo="testrepo", paths=set())
 
 
 @pytest.mark.unit
@@ -19,16 +17,8 @@ async def test_all_files_have_tests(repo_context):
         diff="""--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b"""
     )
     
-    class MockClient:
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            pass
-        async def get(self, url):
-            return Response(200)
-
-    with patch("httpx.AsyncClient", return_value=MockClient()):
-        result = await run(req, repo_context)
+    repo_context.paths = {"src/app.py", "tests/test_app.py"}
+    result = await run(req, repo_context)
         
     assert result.status == "pass"
     assert result.risk_score_modifier == 0
@@ -44,16 +34,7 @@ async def test_missing_test_for_changed_file(repo_context):
         diff="""--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b"""
     )
     
-    class MockClient:
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            pass
-        async def get(self, url):
-            return Response(404)
-
-    with patch("httpx.AsyncClient", return_value=MockClient()):
-        result = await run(req, repo_context)
+    result = await run(req, repo_context)
         
     assert result.status == "warning"
     assert result.risk_score_modifier == 30
@@ -69,16 +50,7 @@ async def test_multiple_missing_tests(repo_context):
         diff="fake diff"
     )
     
-    class MockClient:
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            pass
-        async def get(self, url):
-            return Response(404)
-
-    with patch("httpx.AsyncClient", return_value=MockClient()):
-        result = await run(req, repo_context)
+    result = await run(req, repo_context)
         
     assert result.status == "critical"
     assert result.risk_score_modifier == 60
@@ -102,39 +74,16 @@ async def test_deleted_test_file_detected(repo_context):
 
 
 @pytest.mark.unit
-async def test_no_github_token():
+async def test_missing_file_list():
     req = AnalysisRequest(pr_number=1, repository="test/testrepo", changed_files=["src/app.py"])
-    context = RepoContext(owner="test", repo="testrepo", gh_token=None)
+    context = RepoContext(owner="test", repo="testrepo", paths=None)
     
     result = await run(req, context)
         
     assert result.status == "warning"
     assert result.risk_score_modifier == 25
-    assert "No GitHub token — cannot verify test coverage" in result.findings[0]
-
-
-@pytest.mark.unit
-async def test_github_api_error(repo_context):
-    req = AnalysisRequest(
-        pr_number=1,
-        repository="test/testrepo",
-        changed_files=["src/app.py"]
-    )
-    
-    class MockClient:
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, exc_type, exc_val, exc_tb):
-            pass
-        async def get(self, url):
-            raise HTTPError("API failed")
-
-    with patch("httpx.AsyncClient", return_value=MockClient()):
-        result = await run(req, repo_context)
-        
-    assert result.status == "warning"
-    assert result.risk_score_modifier == 25
-    assert "GitHub API error — manual test review recommended" in result.findings[0]
+    assert "file list is missing" in result.findings[0]
+    assert result.analysed is False
 
 
 @pytest.mark.unit

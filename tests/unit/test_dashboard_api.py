@@ -25,6 +25,12 @@ def setup_env(monkeypatch):
     reset_singletons()
 
 
+@pytest.fixture(autouse=True)
+def no_repositories(monkeypatch):
+    for module in ("services.access", "routers.dashboard"):
+        monkeypatch.setattr(f"platform_app.server.{module}.visible_repo_ids", AsyncMock(return_value={22222}))
+
+
 @pytest.fixture
 def test_app():
     app = FastAPI()
@@ -54,7 +60,7 @@ def test_dashboard_repos_unauthenticated(client):
 @pytest.mark.unit
 def test_dashboard_repos_authenticated(client, auth_header):
     """Authenticated requests should return a list (possibly empty)."""
-    with patch("platform_app.server.routers.dashboard.list_registrations", new_callable=AsyncMock) as mock_list:
+    with patch("platform_app.server.routers.dashboard.list_app_repos", new_callable=AsyncMock) as mock_list:
         mock_list.return_value = []
         resp = client.get("/api/dashboard/repos", headers=auth_header)
         assert resp.status_code == 200
@@ -69,11 +75,10 @@ def test_dashboard_repos_with_data(client, auth_header):
     mock_reg.owner = "testorg"
     mock_reg.repo = "testrepo"
     mock_reg.is_active = True
-    mock_reg.last_synced_at = None
-    mock_reg.sync_error = None
+    mock_reg.gate_status = None
     mock_reg.created_at = None
 
-    with patch("platform_app.server.routers.dashboard.list_registrations", new_callable=AsyncMock) as mock_list, \
+    with patch("platform_app.server.routers.dashboard.list_app_repos", new_callable=AsyncMock) as mock_list, \
          patch("platform_app.server.routers.dashboard.get_analysis_records", new_callable=AsyncMock) as mock_analysis:
         mock_list.return_value = [mock_reg]
         mock_analysis.return_value = []
@@ -89,7 +94,7 @@ def test_dashboard_repos_with_data(client, auth_header):
 @pytest.mark.unit
 def test_dashboard_repo_detail_not_found(client, auth_header):
     """Request for non-existent repo should return 404."""
-    with patch("platform_app.server.routers.dashboard.get_registration_by_id", new_callable=AsyncMock) as mock_get:
+    with patch("platform_app.server.services.db.get_registration_by_id", new_callable=AsyncMock) as mock_get:
         mock_get.return_value = None
         resp = client.get("/api/dashboard/repos/999", headers=auth_header)
         assert resp.status_code == 404
@@ -100,9 +105,9 @@ def test_dashboard_repo_detail_wrong_user(client, auth_header):
     """Request for another user's repo should return 404."""
     mock_reg = MagicMock()
     mock_reg.id = 1
-    mock_reg.user_id = 11111  # Different from auth user (99999)
+    mock_reg.github_repo_id = 11111  # Not among the repositories GitHub says this user can write to
 
-    with patch("platform_app.server.routers.dashboard.get_registration_by_id", new_callable=AsyncMock) as mock_get:
+    with patch("platform_app.server.services.db.get_registration_by_id", new_callable=AsyncMock) as mock_get:
         mock_get.return_value = mock_reg
         resp = client.get("/api/dashboard/repos/1", headers=auth_header)
         assert resp.status_code == 404

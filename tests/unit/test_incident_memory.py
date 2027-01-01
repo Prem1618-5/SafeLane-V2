@@ -20,7 +20,6 @@ def repo_context_mock():
         registration_id="reg1",
         owner="testowner",
         repo="testrepo",
-        gh_token="token",
     )
 
 @pytest.fixture(autouse=True)

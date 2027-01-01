@@ -85,12 +85,15 @@ export default function PRDetail() {
   const analysisTitle = data.pr_number === 0
     ? `Commit ${data.head_sha?.substring(0, 7) || ''}`
     : `Pull Request #${data.pr_number}`;
+  const lostTests = (data.tests?.broken?.length || 0) + (data.tests?.dropped?.length || 0);
   const verdictSummary = isGreenlight
     ? 'SafeLane found no blocking evidence in this analysis.'
     : isInconclusive ? 'Part of this change could not be analysed. See the risk brief for what is missing.'
     : criticalCount > 0
       ? `${criticalCount} critical finding${criticalCount === 1 ? '' : 's'} require remediation before this change can proceed.`
-      : 'This change needs attention before it can proceed.';
+      : lostTests > 0
+        ? `${lostTests} test${lostTests === 1 ? '' : 's'} that used to pass ${lostTests === 1 ? 'is' : 'are'} now broken, skipped or gone.`
+        : 'The combined warnings are too many for this change to pass.';
 
   return (
     <motion.div
@@ -175,8 +178,12 @@ export default function PRDetail() {
           </div>
 
           <div className="flex shrink-0 items-center gap-5 rounded-xl border border-white/80 bg-white p-4 shadow-sm sm:px-5">
-            <ScoreGauge score={data.confidence_score} size={112} />
-            <div className="h-16 w-px bg-slate-200" aria-hidden="true" />
+            {isGreenlight && (
+              <>
+                <ScoreGauge score={data.confidence_score} size={112} />
+                <div className="h-16 w-px bg-slate-200" aria-hidden="true" />
+              </>
+            )}
             <div className="min-w-[6.5rem]">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Verdict</div>
               <div className={`mt-1 flex items-center gap-2 text-lg font-bold ${isGreenlight ? 'text-emerald-600' : isInconclusive ? 'text-amber-600' : 'text-red-600'}`}>
@@ -187,6 +194,31 @@ export default function PRDetail() {
           </div>
         </div>
       </section>
+
+      {data.tests && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm" aria-labelledby="tests-heading">
+          <h2 id="tests-heading" className="text-lg font-bold text-slate-800">Repository tests</h2>
+          <p className="mt-1 text-sm text-slate-600">
+            {data.tests.before} passed before this change, {data.tests.after} pass now. They ran in the sandbox.
+          </p>
+          {[['Broken', data.tests.broken], ['Gone or skipped', data.tests.dropped], ['Flaky, not counted', data.tests.flaky], ['Not analysed', data.tests.not_analysed]]
+            .filter(([, names]) => names?.length > 0)
+            .map(([label, names]) => (
+              <div key={label} className="mt-4">
+                <h3 className="text-sm font-semibold text-slate-700">{label} ({names.length})</h3>
+                <ul className="mt-1 space-y-1">
+                  {names.map((name) => <li key={name} className="break-all font-mono text-sm text-slate-700">{name}</li>)}
+                </ul>
+              </div>
+            ))}
+        </section>
+      )}
+
+      {data.accepted_by && (
+        <p className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-medium text-amber-900">
+          {data.accepted_by} accepted the risk for commit {data.head_sha?.substring(0, 7)}. SafeLane itself did not pass it.
+        </p>
+      )}
 
       <AnimatePresence initial={false}>
         {showRiskBrief && data.risk_brief && (

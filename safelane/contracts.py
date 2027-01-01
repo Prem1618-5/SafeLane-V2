@@ -128,7 +128,7 @@ class RepoContext(BaseModel):
     registration_id: str | None = None
     owner: str = ""
     repo: str = ""
-    gh_token: str | None = None  # decrypted PAT, in-memory only
+    paths: set[str] | None = None  # every file in the commit being analysed
     rollback_strategy: Literal["branch", "direct"] = "branch"
     custom_holiday_dates: list[str] | None = None
     deploy_window_start_utc: int | None = None

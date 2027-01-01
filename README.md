@@ -92,23 +92,39 @@ sudo apt-get update && sudo apt-get install -y runsc
 |---|---|
 | `safelane check`, git hook, model choice, budgets, audit log | Works |
 | `safelane test` and the sandbox | Works for Python |
-| Web dashboard and GitHub webhook | Works, with v2's security holes closed |
+| GitHub App, blocking check, dashboard | Built and tested against a simulated GitHub; not yet against the real one |
 | Proving a bug, fixing it, verifying the fix | Not built yet |
 | Evals against Semgrep and a plain agent | Not built yet |
-| GitHub App with a required check | Not built yet |
 
-## Web dashboard
+## GitHub App: a check that can block a merge
+
+The App checks every pull request in the repositories you choose, and reports a pass or fail. It can read code and pull
+requests and write checks, and nothing else. SafeLane never stores a token for your code.
+
+You need a server with a public https address. For a try-out, a tunnel to your computer works, such as
+`cloudflared tunnel --url http://localhost:8000`.
 
 ```bash
-pip install -r requirements.txt && cp .env.example .env      # fill in the REQUIRED values
+git clone -b v3 https://github.com/Prem1618-5/SafeLane-V2.git && cd SafeLane-V2
+pip install -r requirements.txt && cp .env.example .env      # set ENCRYPTION_KEY and JWT_SECRET
 (cd platform_app/frontend && npm ci && npm run build)
+python -m platform_app.setup_github_app --url https://your-address   # creates the App, one click
 uvicorn platform_app.server.app:app --env-file .env --port 8000
 ```
 
-To block merges, add `SafeLane Change Assurance` as a required status check on your default branch.
-Pull requests into other branches use `SafeLane Change Assurance (branch)`.
+1. Install the App on a repository from the link the setup shows at the end.
+2. Open a pull request. A **SafeLane** check appears on it.
+3. To let it block merges, open the repository's Settings, then Rules, and require the status check `SafeLane` with your
+   App as its source. Until then the check says it cannot stop a merge. Private repositories may need a paid GitHub plan
+   for this.
 
-Set `COOKIE_SECURE=false` only when you run it on plain `http://localhost`.
+**When the check fails**, a repository admin can press **Accept the risk** on GitHub. It applies to that commit only, and
+their name is recorded. Set `REQUIRE_SECOND_PERSON=true` so nobody can accept their own change.
+
+**To also run each repository's tests**, set `RUN_REPO_TESTS=true` and start a worker on a Linux machine with gVisor:
+`python -m platform_app.server.worker` (it reads the same settings from its environment).
+
+Pull requests into other branches get a check named `SafeLane (branch)`. Merge queues are not supported yet.
 
 ## Development
 

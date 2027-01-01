@@ -522,15 +522,6 @@ def test_auth_token_not_leaked_in_auth_me(client):
 # 5. PAT ENDPOINT FEATURE-GATING SECURITY
 # ==============================================================================
 
-@pytest.mark.unit
-def test_pat_endpoint_disabled_by_default(client):
-    """POST /api/github/token must return 403 Forbidden by default (when PAT_ENDPOINT_ENABLED is unset/false)."""
-    session_jwt = create_jwt({"github_username": "pat_tester", "github_id": 111000})
-    client.cookies.set(SESSION_COOKIE_NAME, session_jwt, domain="testserver.local", path="/")
 
-    response = client.post(
-        "/api/github/token",
-        json={"token": "ghp_test_token_value_123"},
-    )
-    assert response.status_code == 403
-    assert "PAT endpoint is not enabled" in response.json()["detail"]
+def test_pasting_a_personal_token_is_not_possible(client):
+    assert client.post("/api/github/token", json={"token": "x"}).status_code in (404, 405)

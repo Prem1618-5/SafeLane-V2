@@ -8,6 +8,7 @@ from fastapi.responses import RedirectResponse
 from typing import Annotated
 from platform_app.server.services.auth_service import create_jwt, verify_jwt, encrypt_token
 from platform_app.server.services.github_service import exchange_code_for_token, get_github_user
+from platform_app.server.services import access
 from platform_app.server.services.db import upsert_user
 
 logger = logging.getLogger('safelane.platform')
@@ -19,9 +20,7 @@ _oauth_states: set[str] = set()
 _oauth_verifiers: dict[str, str] = {}  # state -> code_verifier
 
 GITHUB_OAUTH_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
-# Least privilege: public repositories only. Private code needs the GitHub App, because OAuth
-# has no read-only scope for private repositories ("repo" grants full read/write).
-OAUTH_SCOPES = os.environ.get("GITHUB_OAUTH_SCOPES", "read:user,public_repo")
+# No scopes: a GitHub App's sign-in only ever reaches what the App was installed on.
 STATE_COOKIE_NAME = "safelane_oauth_state"
 STATE_MAX_AGE = 600
 
@@ -55,7 +54,6 @@ async def github_login():
     redirect_url = (
         f"{GITHUB_OAUTH_AUTHORIZE_URL}"
         f"?client_id={client_id}"
-        f"&scope={OAUTH_SCOPES}"
         f"&state={state}"
         f"&code_challenge={code_challenge}"
         f"&code_challenge_method=S256"
@@ -99,6 +97,8 @@ async def github_callback(request: Request, code: str = Query(...), state: str =
             github_username=github_username,
             encrypted_token=encrypted,
         )
+
+        access.forget(github_id)
 
         # 4. Issue a session JWT (contains ONLY username, id, exp — NO raw tokens)
         jwt_token = create_jwt({

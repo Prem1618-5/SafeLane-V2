@@ -1,6 +1,4 @@
 """One test per v2 defect that must not return."""
-import hmac
-import json
 import os
 import time
 from datetime import datetime, timezone
@@ -19,10 +17,9 @@ from safelane import diffs
 from safelane.contracts import AnalysisRequest, EvidenceResult, PRPayload, RepoContext
 from safelane.evidence import verification_readiness
 from safelane.fabric.controller import orchestrate
-from safelane.fabric.publisher import status_context, status_for
 from safelane.fabric.security_preflight import run_preflight
 from safelane.fabric.verdict import build_verdict
-from platform_app.server.services import auth_service, db, github_service, migrations
+from platform_app.server.services import db, migrations
 
 pytestmark = pytest.mark.unit
 NOON = datetime(2026, 9, 2, 12, tzinfo=timezone.utc)
@@ -56,7 +53,7 @@ async def test_starts_on_fresh_sqlite_and_migrates_old_tables(fresh_db):
         await conn.exec_driver_sql("ALTER TABLE registrations DROP COLUMN rollback_strategy")
     await migrations.add_missing_columns()
     await migrations.add_missing_columns()  # idempotent
-    reg = await db.create_registration(user_id=1, owner="o", repo="r", encrypted_token="t")
+    reg = await db.upsert_app_repo(1, 2, "o", "r")
     assert reg.rollback_strategy == "branch"
 
 
@@ -107,41 +104,6 @@ def test_anonymous_analyze_endpoint_is_gone():
         assert client.post(path, json={"pr_number": 1, "repo": "a/b"}).status_code in (404, 405)
 
 
-@pytest.mark.parametrize("admin,status", [(False, 403), (True, 200)])
-async def test_only_a_repo_admin_can_connect_it(fresh_db, admin, status):
-    from platform_app.server.app import app
-    auth_service.reset_singletons()
-    await db.upsert_user(7, "user", auth_service.encrypt_token("tok"))
-    headers = {"Authorization": "Bearer " + auth_service.create_jwt({"github_username": "user", "github_id": 7})}
-    with patch("platform_app.server.routers.registrations.user_administers_repo", AsyncMock(return_value=admin)), \
-         patch("platform_app.server.services.sync_service.sync_repository", AsyncMock()):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
-            first = await client.post("/api/registrations/", json={"owner": "o", "repo": "r"}, headers=headers)
-            await client.post("/api/registrations/", json={"owner": "O", "repo": "R"}, headers=headers)
-            bad = await client.post("/api/registrations/", json={"owner": "o", "repo": ".."}, headers=headers)
-    assert first.status_code == status
-    assert bad.status_code == 422
-    assert len(await db.list_registrations(7)) == (1 if admin else 0)
-
-
-def _github(handler):
-    real = httpx.AsyncClient
-    return patch.object(github_service.httpx, "AsyncClient",
-                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-
-
-@pytest.mark.parametrize("response,expected", [
-    (httpx.Response(200, json={"permissions": {"admin": True}}), True),
-    (httpx.Response(200, json={"permissions": {"admin": False, "push": True}}), False),
-    (httpx.Response(200, json={}), False),
-    (httpx.Response(404), False),
-    (httpx.Response(200, text="not json"), False),
-])
-async def test_admin_check_fails_closed(response, expected):
-    with _github(lambda request: response):
-        assert await github_service.user_administers_repo("t", "o", "r") is expected
-
-
 def test_oauth_callback_needs_the_browser_that_started_it(monkeypatch):
     from platform_app.server.app import app
     from platform_app.server.routers import auth
@@ -149,7 +111,7 @@ def test_oauth_callback_needs_the_browser_that_started_it(monkeypatch):
     monkeypatch.setenv("COOKIE_SECURE", "false")
     auth._oauth_states.clear()
     started = TestClient(app).get("/api/auth/github/login", follow_redirects=False)
-    assert "scope=repo," not in started.headers["location"]
+    assert "scope" not in started.headers["location"]
     state = next(iter(auth._oauth_states))
     other_browser = TestClient(app).get(f"/api/auth/github/callback?code=c&state={state}", follow_redirects=False)
     assert other_browser.status_code == 400
@@ -158,25 +120,9 @@ def test_oauth_callback_needs_the_browser_that_started_it(monkeypatch):
 
 # ── Missing data is never a greenlight ──
 
-async def test_unreadable_diff_is_inconclusive():
-    with _github(lambda request: httpx.Response(406)):
-        diff, files, problem = await github_service.get_pr_change("t", "o/r", 1)
-    report = await orchestrate(PRPayload(pr_number=1, repo="o/r", diff=diff, changed_files=files,
-                                         timestamp=NOON, incomplete_reason=problem))
-    assert report.decision == "inconclusive"
-    assert status_for(report)[0] == "error"
-    assert "406" in report.risk_brief
-
-
-async def test_every_page_of_changed_files_is_read():
-    def handler(request):
-        if not request.url.path.endswith("/files"):
-            return httpx.Response(200, text="diff")
-        page = int(request.url.params["page"])
-        return httpx.Response(200, json=[{"filename": f"{page}-{i}.py"} for i in range(100 if page < 3 else 7)])
-    with _github(handler):
-        _, files, problem = await github_service.get_pr_change("t", "o/r", 1)
-    assert len(files) == 207 and problem is None
+async def test_unreadable_change_is_inconclusive():
+    report = await orchestrate(PRPayload(pr_number=1, repo="o/r", diff="", timestamp=NOON, incomplete_reason="HTTP 406"))
+    assert report.decision == "inconclusive" and "406" in report.risk_brief
 
 
 async def test_empty_diff_is_inconclusive():
@@ -195,41 +141,6 @@ async def test_crashed_module_is_inconclusive():
 def test_blocking_evidence_wins_over_inconclusive():
     critical = EvidenceResult(module="change_intelligence", status="critical", risk_score_modifier=60, recommended_action="")
     assert build_verdict([critical], [], "o/r", not_analysed=["x"]).decision == "blocked"
-
-
-def _pr(head="A", base="main"):
-    def handler(request):
-        if request.url.path.endswith("/files"):
-            return httpx.Response(200, json=[{"filename": "a.py"}])
-        if "diff" in request.headers["accept"]:
-            return httpx.Response(200, text=patch_of("a.py", ["x"]))
-        return httpx.Response(200, json={"head": {"sha": head}, "base": {"ref": base}})
-    return _github(handler)
-
-
-@pytest.mark.parametrize("head,base,ok", [("A", "main", True), ("B", "main", False), ("A", "side", False)])
-async def test_result_must_match_the_commit_and_branch_asked_about(head, base, ok):
-    with _pr(head, base):
-        _, _, problem = await github_service.get_pr_change("t", "o/r", 1, "A", "main")
-    assert (problem is None) is ok
-
-
-def test_a_side_branch_success_cannot_unlock_the_default_branch():
-    assert status_context("main", "main") == "SafeLane Change Assurance"
-    assert len({status_context("main", "main"), status_context("side", "main"), status_context(None, None)}) == 3
-
-
-@pytest.mark.parametrize("changes,status", [({"base": {"ref": {"from": "side"}}}, "accepted"), ({"title": {}}, "ignored")])
-def test_retargeting_a_pr_runs_the_analysis_again(monkeypatch, changes, status):
-    from platform_app.server.app import app
-    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "s")
-    monkeypatch.setenv("GITHUB_TOKEN", "t")
-    body = json.dumps({"action": "edited", "changes": changes, "pull_request": {"number": 1},
-                       "repository": {"full_name": "o/r"}}).encode()
-    signature = "sha256=" + hmac.new(b"s", body, "sha256").hexdigest()
-    response = TestClient(app).post("/webhook/pr", content=body,
-                                    headers={"x-hub-signature-256": signature, "x-github-event": "pull_request"})
-    assert response.json()["status"] == status
 
 
 @pytest.mark.parametrize("extra", [
@@ -309,37 +220,17 @@ def test_added_text_cannot_pose_as_a_diff_header():
 
 # ── Evidence ──
 
-def _contents(urls):
-    def handler(request):
-        urls.append(str(request.url))
-        return httpx.Response(200, json={})
-    real = httpx.AsyncClient
-    return patch.object(verification_readiness.httpx, "AsyncClient",
-                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-
-
 async def test_deleting_another_file_is_not_a_deleted_test():
     diff = patch_of("tests/test_a.py", ["x"]) + "\ndiff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-y"
-    with _contents([]):
-        result = await verification_readiness.run(
-            AnalysisRequest(pr_number=1, repository="a/b", changed_files=["tests/test_a.py", "old.txt"], diff=diff),
-            RepoContext(owner="a", repo="b", gh_token="t"))
+    result = await verification_readiness.run(
+        AnalysisRequest(pr_number=1, repository="a/b", changed_files=["tests/test_a.py", "old.txt"], diff=diff),
+        RepoContext(owner="a", repo="b", paths=set()))
     assert result.status == "pass"
 
 
-async def test_tests_are_looked_up_on_the_pr_commit():
-    urls = []
-    with _contents(urls):
-        await verification_readiness.run(
-            AnalysisRequest(pr_number=1, repository="a/b", changed_files=["src/x.py"], diff="+x", head_sha="abc123"),
-            RepoContext(owner="a", repo="b", gh_token="t"))
-    assert urls and all(u.endswith("?ref=abc123") for u in urls)
-
-
 async def test_release_timing_alone_cannot_block():
-    with _contents([]):
-        report = await orchestrate(
-            PRPayload(pr_number=1, repo="a/b", changed_files=["README.md"], diff=patch_of("README.md", ["the"], ["teh"]),
-                      timestamp=datetime(2026, 12, 25, 22, tzinfo=timezone.utc)),
-            RepoContext(owner="a", repo="b", gh_token="t"))
+    report = await orchestrate(
+        PRPayload(pr_number=1, repo="a/b", changed_files=["README.md"], diff=patch_of("README.md", ["the"], ["teh"]),
+                  timestamp=datetime(2026, 12, 25, 22, tzinfo=timezone.utc)),
+        RepoContext(owner="a", repo="b", paths=set()))
     assert (report.decision, report.confidence_score) == ("greenlight", 100)

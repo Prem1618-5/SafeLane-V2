@@ -217,12 +217,21 @@ def compare(repo: Path, cache: Path, base: str | None = None, team: Team | None 
     """Run the tests at the merge base and on the working copy."""
     repo = root(repo)
     start = git(repo, "merge-base", "--end-of-options", base or find_base(repo), "HEAD").strip()
+    return _compare(repo, start, None, cache, team, accept_dropped)
+
+
+def compare_commits(repo: Path, start: str, commit: str, cache: Path) -> Comparison:
+    """Run the tests at two commits. Works on a bare repository."""
+    return _compare(repo, start, commit, cache, None, False)
+
+
+def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team | None, accept_dropped: bool) -> Comparison:
     runner = Runner(cache, team)
     with tempfile.TemporaryDirectory(prefix="safelane-src-") as tmp:
         old, new = Path(tmp, "old"), Path(tmp, "new")
         for folder in (old, new):
             folder.mkdir()
-        withheld = snapshot(repo, new).withheld
+        withheld = (snapshot_commit(repo, commit, new) if commit else snapshot(repo, new)).withheld
         snapshot_commit(repo, start, old)
         with ThreadPoolExecutor(2) as pool:  # separate sandboxes, so they cannot affect each other
             before, after = pool.map(runner.run, (old, new))

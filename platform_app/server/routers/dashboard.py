@@ -1,35 +1,34 @@
 import json
 import logging
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Depends
 from typing import Annotated
 from platform_app.server.routers.auth import get_current_user
 from platform_app.server.services.db import (
-    list_registrations, get_registration_by_id, get_analysis_records,
-    get_analysis_by_pr, get_pr_records,
+    get_analysis_by_pr, get_analysis_records, get_pr_records, list_app_repos,
 )
-from platform_app.server.services import sync_service
+from platform_app.server.services.access import repo_for, visible_repo_ids
+from platform_app.server.services.github_app import GitHubError, load_config
 from safelane.contracts import MODULE_WEIGHTS
 
 logger = logging.getLogger('safelane.platform')
 
 router = APIRouter()
 
-@router.post("/repos/{reg_id}/sync")
-async def sync_repo(reg_id: int, background_tasks: BackgroundTasks, current_user: Annotated[dict, Depends(get_current_user)]):
-    """Manually trigger a sync for a connected repository."""
-    user_id = current_user["github_id"]
-    reg = await get_registration_by_id(reg_id)
-    if not reg or reg.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Repository not found")
-    
-    background_tasks.add_task(sync_service.sync_repository, reg_id)
-    return {"status": "sync_triggered", "reg_id": reg_id}
+
+@router.get("/app")
+async def github_app(current_user: Annotated[dict, Depends(get_current_user)]):
+    """Where to install the GitHub App, if it is set up."""
+    try:
+        config = load_config()
+    except (GitHubError, OSError, ValueError):
+        config = None
+    return {"install_url": f"https://github.com/apps/{config.slug}/installations/new" if config and config.slug else None}
+
 
 @router.get("/repos")
 async def dashboard_repos(current_user: Annotated[dict, Depends(get_current_user)]):
     """List all connected repositories with safety scores and sync status."""
-    user_id = current_user["github_id"]
-    regs = await list_registrations(user_id)
+    regs = await list_app_repos(await visible_repo_ids(current_user["github_id"]))
 
     repos = []
     for reg in regs:
@@ -43,8 +42,7 @@ async def dashboard_repos(current_user: Annotated[dict, Depends(get_current_user
             "repo": reg.repo,
             "full_name": f"{reg.owner}/{reg.repo}",
             "is_active": reg.is_active,
-            "last_synced_at": reg.last_synced_at.isoformat() if reg.last_synced_at else None,
-            "sync_error": reg.sync_error,
+            "gate_status": reg.gate_status,
             "latest_score": latest.confidence_score if latest else None,
             "latest_decision": latest.decision if latest else None,
             "latest_analysis_at": latest.created_at.isoformat() if latest else None,
@@ -56,11 +54,7 @@ async def dashboard_repos(current_user: Annotated[dict, Depends(get_current_user
 @router.get("/repos/{reg_id}")
 async def dashboard_repo_detail(reg_id: int, current_user: Annotated[dict, Depends(get_current_user)]):
     """Get detailed view of a connected repository."""
-    user_id = current_user["github_id"]
-    reg = await get_registration_by_id(reg_id)
-
-    if not reg or reg.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Repository not found")
+    reg = await repo_for(current_user["github_id"], reg_id)
 
     analyses = await get_analysis_records(reg_id, limit=20)
     prs = await get_pr_records(reg_id, limit=20)
@@ -71,8 +65,7 @@ async def dashboard_repo_detail(reg_id: int, current_user: Annotated[dict, Depen
         "repo": reg.repo,
         "full_name": f"{reg.owner}/{reg.repo}",
         "is_active": reg.is_active,
-        "last_synced_at": reg.last_synced_at.isoformat() if reg.last_synced_at else None,
-        "sync_error": reg.sync_error,
+            "gate_status": reg.gate_status,
         "created_at": reg.created_at.isoformat() if reg.created_at else None,
         "analyses": [{
             "id": a.id,
@@ -98,10 +91,7 @@ async def dashboard_repo_detail(reg_id: int, current_user: Annotated[dict, Depen
 @router.get("/repos/{reg_id}/prs")
 async def dashboard_repo_prs(reg_id: int, current_user: Annotated[dict, Depends(get_current_user)]):
     """List analyzed PRs for a repository."""
-    user_id = current_user["github_id"]
-    reg = await get_registration_by_id(reg_id)
-    if not reg or reg.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Repository not found")
+    reg = await repo_for(current_user["github_id"], reg_id)
 
     analyses = await get_analysis_records(reg_id, limit=50)
     return [{
@@ -121,10 +111,7 @@ async def dashboard_pr_detail(
     current_user: Annotated[dict, Depends(get_current_user)],
 ):
     """Get full analysis detail for a specific PR."""
-    user_id = current_user["github_id"]
-    reg = await get_registration_by_id(reg_id)
-    if not reg or reg.user_id != user_id:
-        raise HTTPException(status_code=404, detail="Repository not found")
+    reg = await repo_for(current_user["github_id"], reg_id)
 
     analysis = await get_analysis_by_pr(reg_id, pr_number)
     if not analysis:
@@ -182,6 +169,8 @@ async def dashboard_pr_detail(
         "evidence_results": normalized_evidence,
         "security_findings": normalized_security,
         "changed_files": changed_files,
+        "tests": json.loads(analysis.tests_json) if analysis.tests_json else None,
+        "accepted_by": analysis.accepted_by,
         "created_at": analysis.created_at.isoformat() if analysis.created_at else None,
     }
 

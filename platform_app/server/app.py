@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import os
 import sys
@@ -8,9 +9,10 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from platform_app.server import worker
 from platform_app.server.services.db import init_db
-from platform_app.server.routers import auth, github_setup, registrations, dashboard
-from safelane.adapters.github import router as safelane_router
+from platform_app.server.services.github_app import GitHubError, load_config
+from platform_app.server.routers import auth, dashboard, github_setup, webhooks
 
 logger = logging.getLogger('safelane.platform')
 logging.basicConfig(
@@ -58,7 +60,20 @@ def _setup_otel(app: FastAPI) -> None:
 async def lifespan(app: FastAPI):
     logger.info("Initializing database...")
     await init_db()
+    task = None
+    # Small setups can run the worker in this process. Repository tests need their own process,
+    # so a busy or stuck test run cannot slow the web server down.
+    if os.environ.get("WORKER_IN_WEB", "true").lower() == "true" and not worker.run_tests_enabled():
+        try:
+            configured = load_config() is not None
+        except (GitHubError, OSError, ValueError) as e:
+            logger.error("GitHub App settings are incomplete: %s", e)
+            configured = False
+        if configured:
+            task = asyncio.create_task(worker.loop())
     yield
+    if task:
+        task.cancel()
     logger.info("Shutting down...")
 
 
@@ -80,18 +95,14 @@ app.add_middleware(
     allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Hub-Signature-256", "X-GitHub-Event"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # ── API Routers ───────────────────────────────────────────────────────────────
 app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(github_setup.router, prefix="/api/github", tags=["github"])
-app.include_router(registrations.router, prefix="/api/registrations", tags=["registrations"])
 app.include_router(dashboard.router, prefix="/api/dashboard", tags=["dashboard"])
-app.include_router(safelane_router, prefix="/api/safelane", tags=["safelane"])
-
-# Webhook at root for direct GitHub delivery
-app.include_router(safelane_router, prefix="", tags=["safelane-compat"], include_in_schema=False)
+app.include_router(webhooks.router, tags=["webhooks"])
 
 
 # ── Health check ──────────────────────────────────────────────────────────────
@@ -131,7 +142,7 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
     @app.get("/{full_path:path}")
     async def serve_spa(request: Request, full_path: str):
         """Serve the SPA — return index.html for all non-API routes."""
-        if full_path.startswith(("api/", "webhook/", "health", "metrics")):
+        if full_path.startswith(("api/", "webhooks/", "health", "metrics")):
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "Not Found"}, status_code=404)
 

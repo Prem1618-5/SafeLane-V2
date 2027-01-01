@@ -80,6 +80,10 @@ def _diff(repo: Path, *args: str) -> str:
     return git(repo, "-c", "core.quotePath=false", *args[:1], *GIT_DIFF, *args[1:], "--")
 
 
+def diff_commits(repo: Path, start: str, commit: str) -> str:
+    return _diff(repo, "diff", start, commit)
+
+
 def _new_files(repo: Path) -> tuple[str, list[str]]:
     """Files git does not track yet, as a diff, plus the ones that cannot be read."""
     diff, problems = "", []
@@ -122,7 +126,7 @@ def check_push(repo: Path, remote: str, refs: str, team: Team | None = None) -> 
             start = git(repo, "merge-base", "--end-of-options", target, sha).strip() if target else EMPTY_TREE
         except RuntimeError:
             start = EMPTY_TREE  # unrelated history: everything is new
-        result = _run(repo, start, _diff(repo, "diff", start, sha), [], sha, team)
+        result = _run(repo, start, diff_commits(repo, start, sha), [], sha, team)
         # A secret removed by a later commit is still published in the history.
         commits = [sha] if start == EMPTY_TREE else [f"{start}..{sha}"]
         seen = {f.file for f in result.findings}

@@ -81,3 +81,27 @@ what disappeared.
 I fixed problems while looking at 20 projects, so a good score there proves little. The honest number comes from 20 other
 projects I had never looked at.
 - **Q:** What is this called? **A:** A held-out test set. Tuning on your test data is overfitting.
+
+## 15. GitHub App or OAuth App
+An OAuth App acts **as the user** and gets broad access. A GitHub App acts **as itself**, only on chosen repositories, with
+exact permissions and tokens that expire within the hour.
+- **In the code:** `platform_app/server/services/github_app.py`.
+- **Q:** How does the App log in? **A:** It signs a short message (JWT) with its private key, and GitHub returns a token for one repository.
+- **Q:** What if someone steals a token? **A:** It reads one repository and dies within the hour. v2's token opened everything the user had.
+
+## 16. Webhook signatures
+Anyone can send a request to a public address. GitHub signs each event with a shared secret (HMAC), so a fake one is refused.
+- **In the code:** `receive` in `platform_app/server/routers/webhooks.py`.
+- **Q:** Why `compare_digest` and not `==`? **A:** `==` stops at the first wrong character, and that time difference can leak the signature.
+
+## 17. A job queue with leases
+The webhook only saves a job and answers fast. A worker "leases" the job for a few minutes. If the worker dies, the lease
+ends and another one takes over.
+- **In the code:** `claim` in `platform_app/server/services/jobs.py`.
+- **Q:** Can two workers take the same job? **A:** No. Claiming is one database update that only succeeds while the job is still free.
+- **Q:** Events can arrive twice or out of order. **A:** Each has an id that is accepted once, and the worker always checks the PR's current commit.
+
+## 18. Tenant isolation
+Many people share one server, so each must see only their own repositories. SafeLane asks GitHub who can write to what,
+and a repository you cannot see looks exactly like one that does not exist.
+- **In the code:** `platform_app/server/services/access.py`.
