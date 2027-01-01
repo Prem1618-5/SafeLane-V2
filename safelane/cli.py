@@ -11,7 +11,7 @@ from pathlib import Path
 from safelane.ai.config import config_path, load_team
 from safelane.ai.providers import ProviderError
 from safelane.core import sandbox
-from safelane.core.check import check
+from safelane.core.check import CheckResult, check, check_push
 from safelane.core.workspace import hooks_dir
 
 HOOK_MARK = "# installed by safelane"
@@ -21,29 +21,44 @@ def _check(args) -> int:
     team = None
     try:
         team = load_team() if args.ai else None
-        result = check(Path(args.path), args.base, team)
-    except (RuntimeError, OSError) as e:
+        if args.pre_push:
+            results = check_push(Path(args.path), args.pre_push, sys.stdin.read(), team)
+        else:
+            results = [check(Path(args.path), args.base, team)]
+    except (RuntimeError, OSError, ValueError) as e:
         print(f"Could not analyse: {e}", file=sys.stderr)
         return 2
+    code = max((r.exit_code for r in results), key=(0, 2, 1).index, default=0)  # blocked outranks inconclusive
     if args.json:
-        out = {"verdict": result.verdict, "base": result.base, "files": result.files,
-               "findings": [f.model_dump() for f in result.findings], "leads": [x.model_dump() for x in result.leads],
-               "not_analysed": result.not_analysed, "usage": asdict(team.budget) if team else None}
-        print(json.dumps(out, indent=2))
-        return result.exit_code
-    print(f"SafeLane: {result.verdict.upper()}  ({len(result.files)} changed files since {result.base})")
-    for f in result.findings:
-        print(f"  {f.severity:8} {f.file}  {f.evidence}")
-    for x in result.leads:
-        print(f"  lead     {x.file}:{x.line}  {x.kind.replace('_', ' ')}, unproven: {x.why}")
-    for reason in result.not_analysed:
-        print(f"  not analysed: {reason}")
+        print(json.dumps({"exit_code": code, "usage": asdict(team.budget) if team else None, "results": [
+            {"verdict": r.verdict, "base": r.base, "files": r.files, "findings": [f.model_dump() for f in r.findings],
+             "leads": [x.model_dump() for x in r.leads], "not_analysed": r.not_analysed, "ai_reviewed": r.ai_reviewed}
+            for r in results]}, indent=2))
+        return code
+    for r in results:
+        _show(r, team)
     if team:
         b = team.budget
         cost = f"${b.usd:.4f}" + (f" + {b.unpriced_calls} calls of unknown cost" if b.unpriced_calls else "")
         print(f"  AI: {b.calls} calls ({b.advisor_calls} advisor), {b.tokens:,} of {b.max_tokens:,} tokens, {cost}")
-    print("  Checked: risky text in added lines" + (", AI review for leads" if team else "") + ". No attacks were run.")
-    return result.exit_code
+    return code
+
+
+def _safe(text: str) -> str:
+    """File names and model text must not be able to move the cursor or repaint the verdict."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _show(r: CheckResult, team) -> None:
+    print(f"SafeLane: {r.verdict.upper()}  ({len(r.files)} changed files since {r.base})")
+    for f in r.findings:
+        print(_safe(f"  {f.severity:8} {f.file}  {f.evidence}"))
+    for x in r.leads:
+        print(_safe(f"  lead     {x.file}:{x.line}  {x.kind.replace('_', ' ')}, unproven: {x.why}"))
+    for reason in r.not_analysed:
+        print(_safe(f"  not analysed: {reason}"))
+    reviewed = f", AI review of {r.ai_reviewed} files" if team else ""
+    print(f"  Checked: risky text in added lines{reviewed}. No attacks were run.")
 
 
 def _doctor(args) -> int:
@@ -74,11 +89,11 @@ def _install_hook(args) -> int:
         print(e, file=sys.stderr)
         return 2
     if hook.exists() and HOOK_MARK not in hook.read_text(errors="replace"):
-        print(f"{hook} already exists and is not ours. Add this line to it yourself:\n  safelane check || exit 1", file=sys.stderr)
+        print(f"{hook} already exists and is not ours. Add this line to it yourself:\n  safelane check --pre-push \"$1\" || exit 1", file=sys.stderr)
         return 1
     hook.parent.mkdir(parents=True, exist_ok=True)
     # -P keeps the repository off the import path, so it cannot supply its own "safelane" module.
-    hook.write_text(f"#!/bin/sh\n{HOOK_MARK}\nexec {shlex.quote(sys.executable)} -P -m safelane check{' --ai' if args.ai else ''}\n")
+    hook.write_text(f"#!/bin/sh\n{HOOK_MARK}\nexec {shlex.quote(sys.executable)} -P -m safelane check --pre-push \"$1\"{' --ai' if args.ai else ''}\n")
     hook.chmod(0o755)
     print(f"Installed {hook}. Every `git push` is now checked first, whichever agent or person runs it.")
     return 0
@@ -92,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--base", help="branch the change will merge into (default: detected)")
     c.add_argument("--ai", action="store_true", help="also ask your configured model for leads")
     c.add_argument("--json", action="store_true")
+    c.add_argument("--pre-push", metavar="REMOTE", help="check the refs git gives a pre-push hook on stdin")
     c.set_defaults(run=_check)
     d = commands.add_parser("doctor", help="show what works on this machine")
     d.set_defaults(run=_doctor)

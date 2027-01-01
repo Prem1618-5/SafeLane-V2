@@ -8,7 +8,8 @@ What stops it:
 - Only loopback networking exists. Nothing is inherited from the host environment.
 - It sees system libraries (read-only), an empty /tmp, and a throwaway copy of the workspace.
   Writes go to memory and vanish; host files are never modified.
-- Time, memory, process and output limits are enforced from outside the sandbox.
+- Time, memory and output limits are enforced from outside the sandbox. As root a process limit
+  applies too; without root, the memory and time limits are what stop a fork bomb.
 
 There is no weaker fallback: without gVisor, `run` raises SandboxUnavailable. No sandbox is
 perfect; a bug in gVisor itself or a hardware side channel is outside what this can stop.

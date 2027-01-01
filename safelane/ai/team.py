@@ -4,7 +4,8 @@ The advisor is called when the worker's answer is unusable twice, or when the wo
 unsure. It sees the same small context plus the worker's draft, never the worker's history, so a
 second opinion costs one short request. Identical questions are answered from a cache for free.
 
-The budget is checked before every call, not after: a call that could overshoot is never made.
+The budget is checked before every call, using the largest answer allowed. A CLI that ignores the
+answer limit can overshoot once, by that one answer; the next call is then refused.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from safelane.ai.context import fence
 from safelane.ai.providers import Provider, ProviderError, Reply, estimate_tokens
 
 
@@ -44,6 +46,8 @@ class Budget:
             raise BudgetExceeded(f"Advisor call limit reached ({self.max_advisor_calls}).")
         if self.tokens + tokens_needed > self.max_tokens:
             raise BudgetExceeded(f"Token limit reached ({self.tokens:,} of {self.max_tokens:,} used).")
+        if self.max_usd is not None and self.unpriced_calls:
+            raise BudgetExceeded("A cost limit is set, but the cost of an earlier call is unknown.")
         if self.max_usd is not None and self.usd >= self.max_usd:
             raise BudgetExceeded(f"Cost limit reached (${self.usd:.2f}).")
 
@@ -63,6 +67,10 @@ class Answer(BaseModel):
     """Base for every structured answer."""
     unsure: bool = False  # the worker sets this to ask for the advisor
 
+    def merge(self, draft: "Answer") -> "Answer":
+        """Combine the advisor's answer (self) with the worker's draft."""
+        return self
+
 
 A = TypeVar("A", bound=Answer)
 
@@ -73,7 +81,7 @@ class Team:
     advisor: Provider | None = None
     budget: Budget = field(default_factory=Budget)
     state_dir: Path | None = None  # cache and audit log; None keeps both off
-    max_output_tokens: int = 4_000
+    max_output_tokens: int = 8_000
 
     def ask(self, purpose: str, instructions: str, context: str, answer: type[A]) -> A:
         """Get a validated answer, or raise ProviderError / BudgetExceeded."""
@@ -95,11 +103,12 @@ class Team:
             if draft:
                 return draft  # still marked unsure; the caller decides what that is worth
             raise ProviderError(f"The model gave no valid answer: {problem}")
-        note = f"A junior reviewer was unsure. Their draft: {draft.model_dump_json()}" if draft else \
+        note = f"A junior reviewer was unsure. Their draft follows. {fence(draft.model_dump_json())}" if draft else \
             "A junior reviewer failed to give a valid answer."
         try:
             text = self._call("advisor", self.advisor, purpose, system, f"{context}\n\n{note}")
-            return answer.model_validate_json(_json_part(text))
+            final = answer.model_validate_json(_json_part(text))
+            return final.merge(draft) if draft else final
         except (ValidationError, ProviderError, BudgetExceeded):
             if draft:
                 return draft

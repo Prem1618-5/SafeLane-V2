@@ -6,7 +6,7 @@ from platform_app.server.services.db import (
     get_analysis_by_sha, set_registration_inactive,
 )
 from platform_app.server.services.auth_service import decrypt_token
-from platform_app.server.services.github_service import get_pr_change
+from platform_app.server.services.github_service import get_pr_change, user_administers_repo
 from safelane.contracts import PRPayload, RepoContext
 from safelane.fabric.controller import orchestrate
 import asyncio
@@ -25,6 +25,11 @@ async def bootstrap_repository(registration_id: int):
         token = decrypt_token(reg.encrypted_token)
     except Exception as e:
         await update_registration_sync(registration_id, error=f"Token decryption failed: {e}")
+        return
+
+    # Rights change: whoever connected this repository must still administer it.
+    if not await user_administers_repo(token, reg.owner, reg.repo):
+        await update_registration_sync(registration_id, error="Could not confirm your admin access on GitHub")
         return
 
     headers = {
@@ -86,7 +91,7 @@ async def bootstrap_repository(registration_id: int):
 
                     try:
                         diff_text, changed_files, problem = await get_pr_change(
-                            token, f"{reg.owner}/{reg.repo}", pr_number
+                            token, f"{reg.owner}/{reg.repo}", pr_number, head_sha
                         )
 
                         payload = PRPayload(

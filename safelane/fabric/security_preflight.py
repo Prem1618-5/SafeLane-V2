@@ -14,10 +14,11 @@ SECURITY_PENALTIES = {"info": 0, "warning": 8, "critical": 25}
 MAX_SECURITY_PENALTY = 40
 
 _CWE = "https://cwe.mitre.org/data/definitions/{}.html"
+_PWN = "https://securitylab.github.com/research/github-actions-preventing-pwn-requests/"
 _ACTIONS = "https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions"
 
 SECRET_PATTERNS = [
-    (r"-----BEGIN[A-Z ]*PRIVATE KEY-----", "Private key PEM block exposed", _CWE.format(798)),
+    (r"-----BEGIN[A-Z ]{0,40}PRIVATE KEY-----", "Private key PEM block exposed", _CWE.format(798)),
     (r"\bgh[pousr]_[A-Za-z0-9]{36,}", "GitHub token exposed", _CWE.format(798)),
     (r"\bgithub_pat_[A-Za-z0-9_]{40,}", "GitHub fine-grained token exposed", _CWE.format(798)),
     (r"\bsk-(?:(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})", "AI provider secret key exposed", _CWE.format(798)),
@@ -40,25 +41,24 @@ PLACEHOLDER_VALUES = {
     "placeholder", "example", "test", "dummy", "replace_me", "replace-me", "todo", "fixme",
 }
 
+# Every repetition is bounded: an unbounded one lets a crafted file make the scan quadratic.
 # (rule id, severity, remediation, [(pattern, description, reference)])
 RULES = [
     ("cicd_hardening_critical", "critical", "Restrict permissions or avoid dangerous workflow configurations.", [
         (r"permissions:\s*write-all", "Excessive CI/CD permissions (write-all)", _ACTIONS),
-        (r"pull_request_target[\s\S]*?checkout", "pull_request_target with checkout",
-         "https://securitylab.github.com/research/github-actions-preventing-pwn-requests/"),
     ]),
     ("cicd_hardening_warning", "warning", "Pin GitHub actions to a SHA or avoid piping curl/wget to sh.", [
         (r"uses:\s*[\w.-]+/[\w./-]+@(?![a-f0-9]{40}\b)[\w./-]+", "Unpinned GitHub action (use commit SHA)", _ACTIONS),
-        (r"curl.*\|\s*(?:sudo\s+)?(?:sh|bash)\b", "curl piped to shell", _CWE.format(78)),
-        (r"wget.*\|\s*(?:sudo\s+)?(?:sh|bash)\b", "wget piped to shell", _CWE.format(78)),
+        (r"curl.{0,300}?\|\s{0,20}(?:sudo\s+)?(?:sh|bash)\b", "curl piped to shell", _CWE.format(78)),
+        (r"wget.{0,300}?\|\s{0,20}(?:sudo\s+)?(?:sh|bash)\b", "wget piped to shell", _CWE.format(78)),
     ]),
     ("code_execution", "warning", "Use safer alternatives for dynamic execution or deserialization.", [
         # (?<![\w.]) keeps method calls such as model.eval() and cursor.exec() out.
         (r"(?<![\w.])eval\(", "Use of eval()", _CWE.format(95)),
         (r"(?<![\w.])exec\(", "Use of exec()", _CWE.format(95)),
-        (r"subprocess\.(?:run|Popen|call|check_call|check_output)\([^)]*shell=True", "subprocess with shell=True", _CWE.format(78)),
+        (r"subprocess\.(?:run|Popen|call|check_call|check_output)\([^)]{0,1000}?shell=True", "subprocess with shell=True", _CWE.format(78)),
         (r"pickle\.loads\(", "Use of pickle.loads()", _CWE.format(502)),
-        (r"yaml\.load\((?!.*SafeLoader)", "yaml.load() without SafeLoader", _CWE.format(502)),
+        (r"yaml\.load\((?!.{0,300}SafeLoader)", "yaml.load() without SafeLoader", _CWE.format(502)),
     ]),
     ("transport_auth", "warning", "Enable SSL and hostname verification.", [
         (r"verify=False", "SSL verification disabled", _CWE.format(295)),
@@ -142,6 +142,11 @@ def run_preflight(diff: str, changed_files: list[str], pr_title: str = "", pr_bo
                     m = re.search(pattern, text)
                     if m:
                         report(rule_id, severity, file, line_at(m.start()), desc, remediation, ref)
+            if not file.endswith(CODE_SUFFIXES):
+                trigger = text.find("pull_request_target")
+                if trigger != -1 and text.find("checkout", trigger) != -1:
+                    report("cicd_hardening_critical", "critical", file, line_at(trigger), "pull_request_target with checkout",
+                           "Do not check out untrusted code in a privileged workflow.", _PWN)
     except Exception:
         logger.exception("Preflight scan crashed")
         findings.append(SecurityFinding(

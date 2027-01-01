@@ -42,7 +42,9 @@ async def orchestrate(payload: PRPayload, repo_context: RepoContext | None = Non
     request = AnalysisRequest.from_pr_payload(payload)
     
     # 2. Run Security Preflight (deterministic, before evidence)
-    security_findings = run_preflight(
+    # In a thread, so a large diff cannot hold up every other request.
+    security_findings = await asyncio.to_thread(
+        run_preflight,
         diff=request.diff,
         changed_files=request.changed_files,
     )

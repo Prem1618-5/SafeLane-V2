@@ -24,11 +24,12 @@ safelane doctor           # show what works on this machine
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Nothing blocking was found in the checks that ran |
+| 0 | Nothing blocking was found in the checks that ran. Read any warnings and leads it lists |
 | 1 | Blocked: something critical was found |
 | 2 | Could not analyse everything. This is never treated as a pass |
 
-An agent can skip a git hook with `--no-verify`. The hook gives fast feedback; the required check
+The hook checks the commits being pushed, not the files on disk, and also finds secrets that a later
+commit removed. An agent can skip a git hook with `--no-verify`. The hook gives fast feedback; the required check
 on GitHub is what will actually hold a merge.
 
 ## Choose your model
@@ -87,6 +88,9 @@ pip install -r requirements.txt && cp .env.example .env      # fill in the REQUI
 (cd platform_app/frontend && npm ci && npm run build)
 uvicorn platform_app.server.app:app --env-file .env --port 8000
 ```
+
+To block merges, add `SafeLane Change Assurance` as a required status check on your default branch.
+Pull requests into other branches use `SafeLane Change Assurance (branch)`.
 
 Set `COOKIE_SECURE=false` only when you run it on plain `http://localhost`.
 

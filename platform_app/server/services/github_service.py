@@ -189,11 +189,25 @@ async def user_administers_repo(token: str, owner: str, repo: str) -> bool:
 MAX_FILE_PAGES = 30  # GitHub lists at most 3000 files per PR
 
 
-async def get_pr_change(token: str, repo_full_name: str, number: int) -> tuple[str, list[str], str | None]:
+async def get_pr_head_and_base(client: httpx.AsyncClient, token: str, repo_full_name: str, number: int) -> tuple[str, str]:
+    """(head commit, base branch) of a PR right now."""
+    resp = await client.get(
+        f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls/{number}",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "SafeLane", "Accept": "application/vnd.github.v3+json"},
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data["head"]["sha"], data["base"]["ref"]
+
+
+async def get_pr_change(
+    token: str, repo_full_name: str, number: int, head_sha: str | None = None, base_ref: str | None = None,
+) -> tuple[str, list[str], str | None]:
     """Fetch a PR's diff and every changed file.
 
     Returns (diff, files, problem). `problem` is set whenever the change could not be read in
-    full; callers must report the analysis as incomplete rather than treat it as an empty change.
+    full, or is not the commit and base branch the caller asked about; callers must report the
+    analysis as incomplete rather than treat it as an empty change.
     """
     url = f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls/{number}"
     auth = {"Authorization": f"Bearer {token}", "User-Agent": "SafeLane"}
@@ -213,8 +227,15 @@ async def get_pr_change(token: str, repo_full_name: str, number: int) -> tuple[s
                 batch = [f["filename"] for f in listing.json()]
                 files.extend(batch)
                 if len(batch) < 100:
-                    return resp.text, files, None
-            return resp.text, files, "The change has more files than GitHub will list."
+                    break
+            else:
+                return resp.text, files, "The change has more files than GitHub will list."
+            # The diff is fetched by PR number, so a push or retarget in between changes it.
+            if head_sha:
+                now = await get_pr_head_and_base(client, token, repo_full_name, number)
+                if now != (head_sha, base_ref or now[1]):
+                    return resp.text, files, "The pull request changed while it was being read."
+            return resp.text, files, None
     except (httpx.HTTPError, ValueError, KeyError) as e:
         logger.error("Could not fetch PR %s#%s: %s", repo_full_name, number, type(e).__name__)
         return "", [], f"Could not reach GitHub ({type(e).__name__})."

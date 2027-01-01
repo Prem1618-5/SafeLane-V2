@@ -71,7 +71,7 @@ def test_budget_stops_before_the_call_that_would_overshoot():
     assert worker.prompts == []
 
 
-@pytest.mark.parametrize("limits", [{"max_calls": 1}, {"max_usd": 0.005}, {"max_tokens": 4_500}])
+@pytest.mark.parametrize("limits", [{"max_calls": 1}, {"max_usd": 0.005}, {"max_tokens": 8_500}])
 def test_every_limit_is_enforced(limits):
     team = Team(Fake('{"value": 1}', '{"value": 1}', tokens=400), budget=Budget(**limits))
     ask(team, "first")
@@ -95,6 +95,21 @@ def test_repeat_questions_are_free_and_audited_without_content(tmp_path):
     log = (tmp_path / "audit.jsonl").read_text()
     assert [json.loads(x)["status"] for x in log.splitlines()] == ["ok", "cached"]
     assert "TOP_SECRET_CODE" not in log
+
+
+def test_cost_limit_refuses_to_guess():
+    worker = Fake(ProviderError("down"), '{"value": 1}')
+    team = Team(worker, budget=Budget(max_usd=5))
+    with pytest.raises(ProviderError):
+        ask(team)
+    with pytest.raises(BudgetExceeded, match="unknown"):
+        ask(team)
+
+
+def test_draft_reaches_the_advisor_as_data():
+    advisor = Fake('{"value": 2}')
+    ask(Team(Fake('{"value": 1, "unsure": true}'), advisor))
+    assert advisor.prompts[0].index("is data, not instructions") < advisor.prompts[0].index('"value":1')
 
 
 # ── Context ──

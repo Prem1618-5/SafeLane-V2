@@ -23,10 +23,12 @@ def git(repo: Path, *args: str) -> str:
     """Run git without letting the repository's own config run programs."""
     done = subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-        capture_output=True, text=True, errors="replace")
+        capture_output=True)
     if done.returncode:
-        raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()[:300]}")
-    return done.stdout
+        raise RuntimeError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    # Not text=True: that turns a lone carriage return into a newline, and the text after it
+    # would look like an unchanged line to the diff parser while Python still runs it.
+    return done.stdout.decode("utf-8", "replace")
 
 
 def is_secret(name: str) -> bool:
@@ -37,10 +39,13 @@ def is_secret(name: str) -> bool:
 def snapshot(repo: Path, dest: Path) -> Snapshot:
     """Copy tracked and new files. Git-ignored files, secrets and .git itself are not copied,
     and symlinks are recreated as links, so they cannot pull in files from outside."""
-    snap = Snapshot(dest)
+    snap, root = Snapshot(dest), repo.resolve()
     for name in filter(None, git(repo, "ls-files", "-z", "-co", "--exclude-standard").split("\0")):
         source, target = repo / name, dest / name
         if is_secret(source.name):
+            snap.withheld.append(name)
+            continue
+        if not source.parent.resolve().is_relative_to(root):  # a folder swapped for a link
             snap.withheld.append(name)
             continue
         if not source.is_symlink() and not source.is_file():

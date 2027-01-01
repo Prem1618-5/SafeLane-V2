@@ -1,5 +1,6 @@
 import logging
 from safelane.contracts import EvidenceResult, SecurityFinding, VerdictReport, MODULE_WEIGHTS, ADVISORY_MODULES
+from safelane.fabric.inputs import plain
 
 logger = logging.getLogger('safelane.verdict')
 
@@ -39,7 +40,7 @@ def build_risk_brief(evidence: list[EvidenceResult], security_findings: list[Sec
 
     if not_analysed:
         lines.append("## Not analysed")
-        lines.extend(f"- {reason}" for reason in not_analysed)
+        lines.extend(f"- {plain(reason)}" for reason in not_analysed)
         lines.append("")
     
     for r in evidence:
@@ -47,7 +48,7 @@ def build_risk_brief(evidence: list[EvidenceResult], security_findings: list[Sec
         if r.findings:
             lines.append("### Findings:")
             for finding in r.findings:
-                lines.append(f"- {finding}")
+                lines.append(f"- {plain(finding)}")
         if r.recommended_action:
             lines.append(f"**Recommendation:** {r.recommended_action}")
         lines.append("")
@@ -56,7 +57,7 @@ def build_risk_brief(evidence: list[EvidenceResult], security_findings: list[Sec
         lines.append("## Security Preflight Findings")
         for sf in security_findings:
             ref = f" ([Reference]({sf.reference}))" if sf.reference else ""
-            lines.append(f"- **{sf.severity.upper()}** [{sf.rule_id}]{ref} in {sf.file}: {sf.evidence}")
+            lines.append(f"- **{sf.severity.upper()}** [{sf.rule_id}]{ref} in {plain(sf.file or '')}: {plain(sf.evidence)}")
             if sf.remediation:
                 lines.append(f"  *Remediation:* {sf.remediation}")
         lines.append("")

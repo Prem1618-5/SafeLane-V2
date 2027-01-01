@@ -4,6 +4,7 @@ import httpx
 from typing import Optional, List
 
 from safelane.contracts import VerdictReport, MODULE_LABELS
+from safelane.fabric.inputs import plain
 
 logger = logging.getLogger('safelane.publisher')
 
@@ -13,8 +14,7 @@ def table_cell(value: str, limit: int = 160) -> str:
     """Sanitize a value for use in a markdown table cell."""
     if not value:
         return ""
-    sanitized = " ".join(value.replace("|", "\\|").split())
-    return sanitized[:limit]
+    return plain(value).replace("|", "\\|")[:limit]
 
 def render_comment(report: VerdictReport) -> str:
     """Build a fixed-template PR comment from a VerdictReport."""
@@ -53,17 +53,6 @@ def render_comment(report: VerdictReport) -> str:
         
     return "\n".join(lines)
 
-def render_copilot_nudge(missing_tests: List[str], repo: str, pr_number: int) -> Optional[str]:
-    """Build a fixed-template @copilot comment for missing tests."""
-    if not missing_tests:
-        return None
-    files_str = "\n".join(f"- `{f}`" for f in missing_tests)
-    return (
-        f"@copilot Please generate unit tests for the following files modified in this PR:\n"
-        f"{files_str}\n\n"
-        "Ensure they cover edge cases and match our testing framework."
-    )
-
 async def post_pr_comment(repo: str, pr_number: int, body: str, token: str) -> bool:
     """POST a comment to a GitHub PR. Returns True on success."""
     url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
@@ -89,33 +78,11 @@ async def post_pr_comment(repo: str, pr_number: int, body: str, token: str) -> b
     return False
 
 async def publish_verdict(report: VerdictReport, repo: str, pr_number: int, token: Optional[str]) -> bool:
-    """Render and post the full verdict comment. Optionally post copilot nudge."""
+    """Render and post the verdict comment."""
     if not token:
         logger.warning("No GitHub token provided, skipping comment publication.")
         return False
-        
-    comment_body = render_comment(report)
-    success = await post_pr_comment(repo, pr_number, comment_body, token)
-    
-    if "BLOCKED" in report.decision.upper():
-        # Look for missing tests in verification_readiness
-        missing_tests = []
-        for er in report.evidence_results:
-            if er.module == "verification_readiness" and er.status != "pass":
-                # Simplistic extraction for MVP
-                for f in er.findings:
-                    if "missing test" in f.lower():
-                        parts = f.split(" ")
-                        for p in parts:
-                            if "." in p and not p.endswith("."):
-                                missing_tests.append(p)
-                                
-        if missing_tests:
-            nudge = render_copilot_nudge(missing_tests, repo, pr_number)
-            if nudge:
-                await post_pr_comment(repo, pr_number, nudge, token)
-                
-    return success
+    return await post_pr_comment(repo, pr_number, render_comment(report), token)
 
 def status_for(report: VerdictReport) -> tuple[str, str]:
     """Commit status for a report. Only a complete, unblocked analysis is a success."""
@@ -125,14 +92,27 @@ def status_for(report: VerdictReport) -> tuple[str, str]:
         return "error", f"Could not analyse: {report.not_analysed[0]}"
     return "failure", f"Blocked - score {report.confidence_score}/100"
 
-async def publish_status(repo: str, sha: str, token: Optional[str], state: str, description: str) -> bool:
+STATUS_CONTEXT = "SafeLane Change Assurance"
+
+def status_context(base_ref: str | None, default_branch: str | None) -> str:
+    """Name of the status for a PR into `base_ref`.
+
+    A status belongs to a commit, not to a PR. With one shared name, a PR into a side branch
+    could earn a success that also unlocks the same commit for the main branch. So only PRs
+    into the default branch use the plain name that the main branch should require.
+    """
+    if base_ref and base_ref == default_branch:
+        return STATUS_CONTEXT
+    return f"{STATUS_CONTEXT} ({base_ref or 'unknown base'})"
+
+async def publish_status(repo: str, sha: str, token: Optional[str], state: str, description: str, context: str = STATUS_CONTEXT) -> bool:
     """Set the SafeLane commit status. A required status that is missing or not a success blocks merging."""
     if not token or "/" not in repo:
         return False
     from platform_app.server.services.github_service import post_commit_status
     owner, name = repo.split("/", 1)
     try:
-        return await post_commit_status(token, owner, name, sha, state, description, "")
+        return await post_commit_status(token, owner, name, sha, state, description, "", context)
     except httpx.HTTPError as e:
         logger.error(f"Could not set commit status: {type(e).__name__}")
         return False

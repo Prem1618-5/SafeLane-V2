@@ -10,7 +10,7 @@ def base_payload():
         pr_number=1,
         repo="owner/repo",
         changed_files=["src/main.py"],
-        diff="def foo():\n+ pass",
+        diff="diff --git a/src/main.py b/src/main.py\n--- a/src/main.py\n+++ b/src/main.py\n@@ -1 +1,2 @@\n def foo():\n+    pass",
         timestamp="2023-01-01T00:00:00Z",
         head_sha="abcdef",
         skip_autofix=False

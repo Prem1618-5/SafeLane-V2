@@ -83,6 +83,13 @@ time.sleep(10); print('SURVIVED')""", limits=Limits(seconds=12, memory_mb=128))
 
 
 @needs_gvisor
+def test_fork_bomb_is_contained():
+    result = py("import os\nwhile True: os.fork()", limits=Limits(seconds=8, memory_mb=128))
+    assert not result.completed or result.exit_code != 0
+    assert sandbox.self_test()  # the machine is still usable
+
+
+@needs_gvisor
 def test_output_flood_is_cut():
     result = py("while True: print('x'*1000)", limits=Limits(seconds=20, output_bytes=10_000))
     assert result.limit_hit == "output" and len(result.stdout) <= 10_000

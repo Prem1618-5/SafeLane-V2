@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Request, BackgroundTasks, HTTPException, Header
 from safelane.contracts import PRPayload, RepoContext
 from safelane.fabric.controller import orchestrate
-from safelane.fabric.publisher import publish_verdict, publish_commit_verdict, publish_status, status_for
+from safelane.fabric.publisher import publish_verdict, publish_commit_verdict, publish_status, status_context, status_for
 
 logger = logging.getLogger('safelane.server')
 
@@ -67,12 +67,12 @@ async def health():
     return {"status": "ok", "service": "safelane"}
 
 
-async def _run_analysis(payload: PRPayload, repo_context: RepoContext):
+async def _run_analysis(payload: PRPayload, repo_context: RepoContext, context: str):
     try:
         report = await orchestrate(payload, repo_context)
         # The status comes first: it is what can hold the merge, the comment only explains it.
         if payload.head_sha:
-            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, *status_for(report))
+            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, *status_for(report), context)
         await publish_verdict(report, payload.repo, payload.pr_number, repo_context.gh_token)
 
         # Persist analysis record to DB
@@ -90,7 +90,7 @@ async def _run_analysis(payload: PRPayload, repo_context: RepoContext):
     except Exception as e:
         logger.error(f"Analysis failed: {e}")
         if payload.head_sha:
-            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, "error", "SafeLane could not complete the analysis")
+            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, "error", "SafeLane could not complete the analysis", context)
 
 async def _run_push_analysis(payload: PRPayload, repo_context: RepoContext):
     try:
@@ -139,7 +139,9 @@ async def webhook_pr(
         return {"status": "ignored", "reason": f"not a supported event: {event}"}
         
     action = data.get("action")
-    if event == "pull_request" and action not in ["opened", "synchronize", "reopened"]:
+    # "edited" matters only when the PR was pointed at another branch: that changes what it merges.
+    retargeted = action == "edited" and "base" in (data.get("changes") or {})
+    if event == "pull_request" and action not in ["opened", "synchronize", "reopened"] and not retargeted:
         return {"status": "ignored", "reason": f"action {action} ignored"}
     
     repo_data = data.get("repository", {})
@@ -150,6 +152,10 @@ async def webhook_pr(
     repo_context = await get_repo_context(repo_name)
     if not repo_context:
         raise HTTPException(status_code=404, detail="Repo context not found")
+    if repo_context.registration_id != "env-fallback":
+        from platform_app.server.services.github_service import user_administers_repo
+        if not await user_administers_repo(repo_context.gh_token, repo_context.owner, repo_context.repo):
+            raise HTTPException(status_code=403, detail="The connected account does not administer this repository")
         
     if event == "push":
         ref = data.get("ref", "")
@@ -190,10 +196,12 @@ async def webhook_pr(
 
     from platform_app.server.services.github_service import get_pr_change
     head_sha = pr_data.get("head", {}).get("sha", "")
+    base_ref = pr_data.get("base", {}).get("ref")
+    context = status_context(base_ref, repo_data.get("default_branch"))
     if head_sha:
-        await publish_status(repo_name, head_sha, repo_context.gh_token, "pending", "Analysis in progress")
+        await publish_status(repo_name, head_sha, repo_context.gh_token, "pending", "Analysis in progress", context)
     diff_text, changed_files, problem = await get_pr_change(
-        repo_context.gh_token, repo_name, pr_data.get("number", 0)
+        repo_context.gh_token, repo_name, pr_data.get("number", 0), head_sha, base_ref
     )
 
     payload = PRPayload(
@@ -207,5 +215,5 @@ async def webhook_pr(
         incomplete_reason=problem,
     )
 
-    background_tasks.add_task(_run_analysis, payload, repo_context)
+    background_tasks.add_task(_run_analysis, payload, repo_context, context)
     return {"status": "accepted"}

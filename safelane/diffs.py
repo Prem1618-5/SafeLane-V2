@@ -14,12 +14,18 @@ class FileChange:
     path: str
     status: str = "modified"  # added | modified | deleted | renamed
     binary: bool = False
+    submodule: bool = False
     added: list[tuple[int, str]] = field(default_factory=list)  # (line number, text)
     removed: list[str] = field(default_factory=list)
 
 
 def _name(raw: str) -> str:
-    raw = raw.split("\t", 1)[0].strip().strip('"')
+    raw = raw.split("\t", 1)[0].strip()
+    if len(raw) > 1 and raw[0] == raw[-1] == '"':  # git quotes unusual names, C style
+        try:
+            raw = raw[1:-1].encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+        except UnicodeError:
+            raw = raw[1:-1]
     return raw[2:] if raw[:2] in ("a/", "b/") else raw
 
 
@@ -46,7 +52,8 @@ def parse(diff: str) -> list[FileChange]:
         in_hunk = old_left > 0 or new_left > 0
         if not in_hunk:
             if line.startswith("diff --git "):
-                cur = FileChange(path=_name(line.rsplit(" b/", 1)[-1]))
+                quoted = line.rfind(' "b/')
+                cur = FileChange(path=_name(line[quoted + 1:] if quoted != -1 else line.rsplit(" b/", 1)[-1]))
                 files.append(cur)
                 continue
             if line.startswith("--- ") and not line.startswith("--- -"):
@@ -65,6 +72,8 @@ def parse(diff: str) -> list[FileChange]:
                 else:
                     current().path = name
                 continue
+            if re.match(r"(?:index \S+|new file mode|new mode|deleted file mode) 160000$", line):
+                current().submodule = True
             if line.startswith("deleted file mode"):
                 current().status = "deleted"
                 continue
@@ -106,3 +115,20 @@ def for_new_file(path: str, text: str) -> str:
         lines.pop()
     return "\n".join([f"diff --git a/{path} b/{path}", "new file mode 100644", "--- /dev/null", f"+++ b/{path}",
                       f"@@ -0,0 +1,{len(lines)} @@", *(f"+{x}" for x in lines)]) + "\n"
+
+
+# Pictures and fonts are not code. Every other binary must be reported as not analysed.
+INERT_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf")
+
+
+def unreadable(changes: list[FileChange]) -> list[str]:
+    """Reasons parts of this change cannot be checked by reading the diff."""
+    reasons = []
+    for c in changes:
+        if c.status == "deleted":
+            continue
+        if c.submodule:
+            reasons.append(f"{c.path}: submodule, its code is not in this change")
+        elif c.binary and not c.path.lower().endswith(INERT_SUFFIXES):
+            reasons.append(f"{c.path}: binary file")
+    return reasons

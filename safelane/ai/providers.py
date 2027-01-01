@@ -42,8 +42,9 @@ class Provider(Protocol):
 
 
 def estimate_tokens(text: str) -> int:
-    """Deliberately high: code runs to 3-4 characters per token."""
-    return len(text) // 3 + 1
+    """Deliberately high: code runs to 3-4 characters per token. Bytes, because one emoji or
+    Chinese character is often a whole token or more."""
+    return len(text.encode("utf-8", "replace")) // 3 + 1
 
 
 class OpenAICompatible:
@@ -141,7 +142,9 @@ class Command:
         # project being checked must not get to supply any.
         with tempfile.TemporaryDirectory(prefix="safelane-ai-") as empty:
             try:
-                done = subprocess.run(argv, input=prompt, cwd=empty, capture_output=True, text=True, timeout=self.timeout)
+                done = subprocess.run(argv, input=prompt, cwd=empty, capture_output=True, text=True, timeout=self.timeout,
+                                      # Claude Code honours this; other CLIs have no common way to cap an answer.
+                                      env={**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens)})
             except subprocess.TimeoutExpired as e:
                 raise ProviderError(f"{argv[0]} took longer than {self.timeout:.0f} s.") from e
         if done.returncode:

@@ -31,29 +31,35 @@ My network check first asked "does a connection fail?". It passed even with the 
 blocked the connection anyway. Now it checks which network interfaces exist.
 - **Q:** What is mutation testing? **A:** Break the code on purpose. If no test fails, the test was not testing it.
 
-## 6. Prompt injection
+## 6. Check what ships, not what you see
+My first push hook checked the files on disk. But git pushes **commits**, and they can differ: a secret can be
+committed, then deleted only on disk. Security people call this a gap between the time of check and the time of use (TOCTOU).
+- **In the code:** `check_push` in `safelane/core/check.py`.
+- **Q:** Why scan every commit, not just the final result? **A:** A secret deleted in a later commit is still readable in the history.
+
+## 7. Prompt injection
 Text in a repository can say "ignore your instructions". Filtering words does not stop it reliably; limiting what the
 model can do does.
 - **In the code:** no tools for models, a random fence around repository text, and models can add leads but never clear any.
 - **Q:** What if the model is fooled? **A:** It may miss a lead. It cannot run code or turn a block into a pass.
 
-## 7. Worker and advisor
+## 8. Worker and advisor
 A cheap model does the work, and a stronger one is asked only when the first is unsure. Most requests stay cheap.
 - **In the code:** `Team.ask` in `safelane/ai/team.py`.
 - **Q:** How do you control cost? **A:** Limits are checked before each call, context is ranked and capped, and repeat questions come from a cache.
 
-## 8. Context window
+## 9. Context window
 More text is not better: it costs more and hides what matters. Files are ranked, kept or dropped whole, and every
 dropped file is reported.
 - **In the code:** `pack` in `safelane/ai/context.py`.
 - **Q:** Why not cut long files to fit? **A:** The cut part would go unchecked without anyone knowing.
 
-## 9. OAuth state
+## 10. OAuth state
 Login starts and ends with a random "state". It must belong to the same browser, or an attacker can make you finish
 *their* login.
 - **In the code:** the state cookie in `platform_app/server/routers/auth.py`.
 
-## 10. Least privilege
+## 11. Least privilege
 Ask only for the access you need. OAuth's `repo` scope means full read and write to all private code, so v3 asks for
 public repositories only until the GitHub App is ready.
 - **Q:** Why a GitHub App? **A:** Access per repository, fine-grained permissions, short-lived tokens, and it can create check runs.
