@@ -1,0 +1,59 @@
+# Learning notes
+
+Each idea in 2-3 lines, then the questions an interviewer may ask.
+
+## 1. Fail closed
+If a check cannot run, the answer must be "I don't know", never "fine". v2 treated a diff it could not download as an
+empty diff, and passed it.
+- **In the code:** `decide()` in `safelane/fabric/verdict.py`, exit code 2 in `safelane/core/check.py`.
+- **Q:** What happens if GitHub returns an error halfway? **A:** The result is "inconclusive", and the status is not a success.
+
+## 2. Path traversal
+The user controls part of a file path and uses `..` or an absolute path to leave the intended folder. The fix is to
+resolve the final path first, then check it is still inside the folder.
+- **In the code:** `serve_spa` in `platform_app/server/app.py`.
+- **Q:** Why not just block `..`? **A:** Absolute paths, encoding and symlinks get around it. Checking the resolved result covers them all.
+
+## 3. Broken access control
+Being logged in is not the same as being allowed. v2 let any user connect any repository.
+- **In the code:** `user_administers_repo` asks GitHub and treats every error as "no".
+- **Q:** Authentication or authorisation? **A:** Authentication is who you are. Authorisation is what you may do.
+
+## 4. Sandbox: why gVisor
+A Docker container shares the host's kernel, so one kernel bug can let code escape. gVisor runs its own kernel in user
+space, so untrusted code never talks to the real one directly.
+- **In the code:** `safelane/core/sandbox.py`.
+- **Q:** Is it perfect? **A:** No. A gVisor bug or a hardware side channel could break it. MicroVMs are stronger but need KVM.
+- **Q:** How do you know it works? **A:** Abuse tests, and I removed controls one by one to see the tests fail.
+
+## 5. Test your tests
+My network check first asked "does a connection fail?". It passed even with the sandbox opened, because a firewall
+blocked the connection anyway. Now it checks which network interfaces exist.
+- **Q:** What is mutation testing? **A:** Break the code on purpose. If no test fails, the test was not testing it.
+
+## 6. Prompt injection
+Text in a repository can say "ignore your instructions". Filtering words does not stop it reliably; limiting what the
+model can do does.
+- **In the code:** no tools for models, a random fence around repository text, and models can add leads but never clear any.
+- **Q:** What if the model is fooled? **A:** It may miss a lead. It cannot run code or turn a block into a pass.
+
+## 7. Worker and advisor
+A cheap model does the work, and a stronger one is asked only when the first is unsure. Most requests stay cheap.
+- **In the code:** `Team.ask` in `safelane/ai/team.py`.
+- **Q:** How do you control cost? **A:** Limits are checked before each call, context is ranked and capped, and repeat questions come from a cache.
+
+## 8. Context window
+More text is not better: it costs more and hides what matters. Files are ranked, kept or dropped whole, and every
+dropped file is reported.
+- **In the code:** `pack` in `safelane/ai/context.py`.
+- **Q:** Why not cut long files to fit? **A:** The cut part would go unchecked without anyone knowing.
+
+## 9. OAuth state
+Login starts and ends with a random "state". It must belong to the same browser, or an attacker can make you finish
+*their* login.
+- **In the code:** the state cookie in `platform_app/server/routers/auth.py`.
+
+## 10. Least privilege
+Ask only for the access you need. OAuth's `repo` scope means full read and write to all private code, so v3 asks for
+public repositories only until the GitHub App is ready.
+- **Q:** Why a GitHub App? **A:** Access per repository, fine-grained permissions, short-lived tokens, and it can create check runs.

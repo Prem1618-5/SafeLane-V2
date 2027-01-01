@@ -1,69 +1,100 @@
-<div align="center">
+# SafeLane v3
 
-# 🛡️ SafeLane v2
-### *The Autonomous Change Assurance Fabric & Pre-Deployment Risk Gate for GitHub*
+SafeLane checks code changes before they ship, whether a person or a coding agent wrote them.
+It runs inside your coding session (Claude Code, Antigravity, Codex, or any tool that uses git),
+on your laptop or in a cloud session.
 
-[![Tests](https://img.shields.io/badge/Tests-107%2F107%20Passed-10B981?style=for-the-badge&logo=pytest&logoColor=white)](file:///d:/Development%20Project/SafeLane%20v2/tests/)
-[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-Unified%20Gateway-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![React](https://img.shields.io/badge/Frontend-React%2018%20%2B%20Tailwind-61DAFB?style=for-the-badge&logo=react&logoColor=black)](file:///d:/Development%20Project/SafeLane%20v2/platform/frontend/)
-[![OAuth](https://img.shields.io/badge/GitHub-OAuth%202.0%20PKCE-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](LICENSE)
+> **Status: in development.** See [what works today](#what-works-today). SafeLane never calls
+> code "safe". It tells you what it checked, what it found, and what it could not check.
 
-<br/>
+## Quick start
 
-> **"Tests pass" is not the same as "safe to ship."**  
-> SafeLane v2 reads every GitHub pull request like a principal site reliability engineer — synthesizing deterministic security preflights, multi-agent evidence modules, calendar heuristics, and historical incident memory into a single mathematical **Deployment Confidence Score (0–100)** with actionable rollback playbooks and Copilot test nudges posted directly to the PR.
-
-<br/>
-
-SafeLane fills a critical operational gap. It acts as an automated, objective change reviewer that protects engineering teams from high-risk, silent regressions like deleted `@retry` decorators, unsafe SQL migrations, missing tests, or calendar hazards (Friday 5 PM deploys).
-
-</div>
-
----
-
-## 🚀 Quickstart
-
-SafeLane v2 is built as a unified platform containing both the FastAPI engine and React SPA.
+You need Python 3.12+ and git.
 
 ```bash
-# 1. Clone repository
-git clone https://github.com/Vishal-047/safe-lane_demo.git
-cd "SafeLane v2"
+git clone -b v3 https://github.com/Prem1618-5/SafeLane-V2.git
+pip install ./SafeLane-V2
 
-# 2. Setup Python virtual environment
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-
-# 3. Install dependencies & configure env
-pip install -r requirements.txt
-cp .env.example .env
-
-# 4. Run the platform
-uvicorn platform_app.server.app:app --reload --port 8000
+cd your-project
+safelane check            # check everything since you left the main branch
+safelane check --ai       # also ask your model where to look more closely
+safelane install-hook     # check every `git push`, whoever or whatever runs it
+safelane doctor           # show what works on this machine
 ```
 
-> **Note:** You will need to configure a GitHub OAuth App and update your `.env` to fully use the platform. See [Operations & Setup](Docs/operations.md) for detailed instructions.
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing blocking was found in the checks that ran |
+| 1 | Blocked: something critical was found |
+| 2 | Could not analyse everything. This is never treated as a pass |
 
----
+An agent can skip a git hook with `--no-verify`. The hook gives fast feedback; the required check
+on GitHub is what will actually hold a merge.
 
-## 📚 Documentation
+## Choose your model
 
-Detailed documentation has been split into focused domains:
+With no settings, `--ai` uses the first of these it finds: a signed-in Claude Code, then
+`ANTHROPIC_API_KEY`, then a local Ollama. To choose, edit `~/.config/safelane/config.toml`:
 
-| Document | Description |
-| :--- | :--- |
-| **[Product Overview](Docs/product.md)** | The "Why" and "How": SafeLane's philosophy, the five core pillars, and UI/UX experience. |
-| **[Technical Design](Docs/technical-design.md)** | System architecture, end-to-end orchestration flow, invariants, and testing matrix. |
-| **[Operations & Setup](Docs/operations.md)** | Step-by-step setup guides, GitHub OAuth configuration, and local webhook simulation. |
-| **[Roadmap](Docs/roadmap.md)** | Planned features, PAT support integration, and future expansion paths. |
+```toml
+[worker]                                  # does the work
+provider = "openai"                       # any OpenAI-compatible server
+model = "qwen3-coder"
+base_url = "http://localhost:11434/v1"    # add api_key_env = "NAME_OF_VARIABLE" for hosted ones
 
----
+[advisor]                                 # asked only when the worker is unsure
+provider = "command"                      # a signed-in agent CLI; Claude Code by default
+model = "opus"                            # for another CLI, add argv = ["tool", "--model", "{model}"]
 
-<div align="center">
+[budget]                                  # hard limits for each run
+max_tokens = 200000
+max_calls = 20
+max_advisor_calls = 2
+```
 
-**SafeLane v2** — *Engineered with precision for safer software delivery.*  
-Made with ❤️ for GitHub developers and engineering reliability teams.
+`--ai` sends the full text of changed Python files to that model. With a custom `argv`, turn that
+tool's own file and shell access off.
 
-</div>
+## The sandbox
+
+Untrusted code runs only inside [gVisor](https://gvisor.dev), without Docker. It gets its own
+kernel, no network, none of your files or secrets, and hard limits on time, memory and output. If
+gVisor is missing, SafeLane refuses to run the code.
+
+gVisor needs Linux (WSL2 on Windows, a Linux VM on macOS). On Debian or Ubuntu:
+
+```bash
+curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list
+sudo apt-get update && sudo apt-get install -y runsc
+```
+
+## What works today
+
+| Part | State |
+|---|---|
+| `safelane check`, git hook, model choice, budgets, audit log | Works |
+| Sandbox | Works; nothing calls it yet except `safelane doctor` |
+| Web dashboard and GitHub webhook | Works, with v2's security holes closed |
+| Proving a bug, fixing it, verifying the fix | Not built yet |
+| Evals against Semgrep and a plain agent | Not built yet |
+| GitHub App with a required check | Not built yet |
+
+## Web dashboard
+
+```bash
+pip install -r requirements.txt && cp .env.example .env      # fill in the REQUIRED values
+(cd platform_app/frontend && npm ci && npm run build)
+uvicorn platform_app.server.app:app --env-file .env --port 8000
+```
+
+Set `COOKIE_SECURE=false` only when you run it on plain `http://localhost`.
+
+## Development
+
+```bash
+pip install -r requirements.txt pytest-xdist && python -m pytest -n 4
+```
+
+Plan and decisions: [Docs/V3.md](Docs/V3.md). Concepts and interview questions: [LEARNING.md](LEARNING.md).
+Other files in `Docs/` describe v2.
