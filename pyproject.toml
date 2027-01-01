@@ -20,10 +20,6 @@ include = ["safelane*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-markers = [
-    "unit: pure mock/unit test, no real I/O",
-    "integration: real agent logic, external Azure stubbed",
-    "azure_required: needs live Azure creds, auto-skipped if absent",
-    "foundry_required: needs live Foundry creds, auto-skipped if absent",
-]
+asyncio_default_fixture_loop_scope = "function"
+markers = ["unit: no real I/O", "integration: several parts together"]
 testpaths = ["tests"]
