@@ -1,8 +1,22 @@
 [project]
 name = "safelane"
-version = "2.1.0"
-description = "AI-powered pre-deployment risk gate for GitHub pull requests"
+version = "3.0.0.dev0"
+description = "Checks code changes, from people or coding agents, before they ship"
 requires-python = ">=3.12"
+dependencies = ["httpx>=0.25", "pydantic>=2.5"]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=2.0"]
+
+[project.scripts]
+safelane = "safelane.cli:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["safelane*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

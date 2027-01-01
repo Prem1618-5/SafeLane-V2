@@ -77,6 +77,14 @@ PROMPT_INJECTION_PATTERNS = [
 ]
 
 
+CODE_SUFFIXES = (".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java", ".rb")
+
+
+def _is_test(path: str) -> bool:
+    parts = path.split("/")
+    return any(x in ("test", "tests", "__tests__") for x in parts[:-1]) or parts[-1].startswith("test_")
+
+
 def _added_text(diff: str, changed_files: list[str]) -> list[tuple[str, list[tuple[int | None, str]]]]:
     """(file, added lines) for each changed file. Removed and context lines are not scanned."""
     if not diffs.looks_like_diff(diff):
@@ -117,7 +125,9 @@ def run_preflight(diff: str, changed_files: list[str], pr_title: str = "", pr_bo
                 # Check every match: a placeholder must not hide a real secret after it.
                 for m in re.finditer(pattern, text):
                     if m.group(1).strip().lower() not in PLACEHOLDER_VALUES:
-                        report("secret_exposure", "critical", file, line_at(m.start()), f"Redacted secret match found: {desc}", rotate, ref)
+                        # Tests are full of made-up passwords; real key formats above stay critical anywhere.
+                        report("secret_exposure", "warning" if _is_test(file) else "critical", file,
+                               line_at(m.start()), f"Redacted secret match found: {desc}", rotate, ref)
                         break
             for pattern, desc, ref in PROMPT_INJECTION_PATTERNS:
                 m = re.search(pattern, text)
@@ -126,6 +136,8 @@ def run_preflight(diff: str, changed_files: list[str], pr_title: str = "", pr_bo
             if file == "PR description":
                 continue
             for rule_id, severity, remediation, patterns in RULES:
+                if rule_id.startswith("cicd_") and file.endswith(CODE_SUFFIXES):
+                    continue
                 for pattern, desc, ref in patterns:
                     m = re.search(pattern, text)
                     if m:

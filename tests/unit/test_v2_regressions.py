@@ -217,6 +217,18 @@ def test_scanner_has_no_known_false_alarms(line):
     assert rules(patch_of("f", [line])) == []
 
 
+def test_made_up_passwords_in_tests_warn_but_real_keys_still_block():
+    made_up = run_preflight(patch_of("tests/test_a.py", ['password = "hunter2hunter2"']), [])
+    real = run_preflight(patch_of("tests/test_a.py", ["k = 'AKIA" + "IOSFODNN7EXAMPLE'"]), [])
+    assert ([f.severity for f in made_up], [f.severity for f in real]) == (["warning"], ["critical"])
+
+
+def test_workflow_rules_ignore_source_code():
+    line = "on: pull_request_target checkout"
+    assert rules(patch_of(".github/workflows/a.yml", [line])) == ["cicd_hardening_critical"]
+    assert rules(patch_of("rules.py", [line])) == []
+
+
 def test_added_text_cannot_pose_as_a_diff_header():
     changes = diffs.parse(patch_of("real.py", ["++ b/fake.py", "-- a/fake.py"], ["-- x"]))
     assert [(c.path, c.status, len(c.added)) for c in changes] == [("real.py", "modified", 2)]

@@ -97,3 +97,12 @@ def parse(diff: str) -> list[FileChange]:
             line_no += 1
             old_left, new_left = max(0, old_left - 1), max(0, new_left - 1)
     return files
+
+
+def for_new_file(path: str, text: str) -> str:
+    """The diff git would show for a file it does not track yet."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join([f"diff --git a/{path} b/{path}", "new file mode 100644", "--- /dev/null", f"+++ b/{path}",
+                      f"@@ -0,0 +1,{len(lines)} @@", *(f"+{x}" for x in lines)]) + "\n"

@@ -52,3 +52,12 @@ def snapshot(repo: Path, dest: Path) -> Snapshot:
         if not path.is_symlink():
             path.chmod(0o777 if path.is_dir() else path.stat().st_mode | 0o666)
     return snap
+
+
+def hooks_dir(repo: Path) -> Path:
+    """Where this repository's hooks live. Not via git(), which turns hooks off."""
+    done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"{repo} is not a git repository.")
+    return Path(done.stdout.strip())
