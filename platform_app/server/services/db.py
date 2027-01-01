@@ -132,6 +132,8 @@ class Job(Base):
     base_ref: Mapped[str] = mapped_column(String, nullable=False)
     check_name: Mapped[str] = mapped_column(String, nullable=False)
     check_run_id: Mapped[int] = mapped_column(BigInteger, nullable=True)
+    actor: Mapped[str] = mapped_column(String, nullable=True)  # who pushed or opened; None if not known
+    from_fork: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String, nullable=False, default="queued", index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     lease_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -236,6 +238,23 @@ async def set_gate_status(reg_id: int, status: str) -> None:
     async with async_session() as session:
         await session.execute(update(Registration).where(Registration.id == reg_id).values(gate_status=status))
         await session.commit()
+
+
+async def list_active_app_repos() -> list[Registration]:
+    async with async_session() as session:
+        return list((await session.execute(select(Registration).where(
+            Registration.is_active == True, Registration.installation_id.is_not(None)).order_by(Registration.id))).scalars())
+
+
+async def take_user_token(github_id: int) -> str | None:
+    """Remove and return a user's stored sign-in token."""
+    async with async_session() as session:
+        user = (await session.execute(select(User).where(User.github_id == github_id))).scalars().first()
+        token = user.encrypted_token if user else None
+        if token:
+            user.encrypted_token = None
+            await session.commit()
+        return token
 
 
 async def mark_accepted(registration_id: int, pr_number: int, head_sha: str, who: str) -> None:

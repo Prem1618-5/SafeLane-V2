@@ -12,7 +12,7 @@ export function GateLabel({ status }) {
   const required = status === 'required';
   return (
     <span className={`text-xs font-semibold ${required ? 'text-emerald-700' : 'text-amber-700'}`}>
-      {required ? 'Blocks merging' : `Cannot block merging: ${status}`}
+      {required ? 'Blocks merging' : `Not fully protected: ${status}`}
     </span>
   );
 }

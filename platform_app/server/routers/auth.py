@@ -6,10 +6,10 @@ import logging
 from fastapi import APIRouter, HTTPException, Depends, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from typing import Annotated
-from platform_app.server.services.auth_service import create_jwt, verify_jwt, encrypt_token
-from platform_app.server.services.github_service import exchange_code_for_token, get_github_user
+from platform_app.server.services.auth_service import create_jwt, decrypt_token, encrypt_token, verify_jwt
+from platform_app.server.services.github_service import exchange_code_for_token, get_github_user, revoke_token
 from platform_app.server.services import access
-from platform_app.server.services.db import upsert_user
+from platform_app.server.services.db import take_user_token, upsert_user
 
 logger = logging.getLogger('safelane.platform')
 
@@ -157,8 +157,18 @@ async def read_users_me(request: Request):
 
 
 @router.post("/logout")
-async def logout(response: Response):
-    """Clear the session cookie."""
+async def logout(request: Request):
+    """End the session, and delete the stored GitHub sign-in token here and at GitHub."""
+    try:
+        github_id = (await get_current_user(request))["github_id"]
+        access.forget(github_id)
+        stored = await take_user_token(github_id)
+        if stored:
+            await revoke_token(decrypt_token(stored))
+    except HTTPException:
+        pass  # not signed in
+    except Exception as e:
+        logger.warning("Sign-out could not remove the GitHub token: %s", type(e).__name__)
     resp = Response(content='{"status": "logged_out"}', media_type="application/json")
     resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return resp

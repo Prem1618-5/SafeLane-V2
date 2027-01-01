@@ -29,7 +29,7 @@ def manifest(name: str, url: str, port: int, public: bool) -> dict:
     return {"name": name, "url": url, "public": public, "redirect_url": f"http://127.0.0.1:{port}/done",
             "hook_attributes": {"url": f"{url}/webhooks/github", "active": True},
             "callback_urls": [f"{url}/api/auth/github/callback"], "setup_url": f"{url}/repos",
-            "default_permissions": PERMISSIONS, "default_events": ["pull_request"]}
+            "default_permissions": PERMISSIONS, "default_events": ["pull_request", "check_run", "check_suite"]}
 
 
 def write_env(path: Path, app: dict, url: str) -> None:

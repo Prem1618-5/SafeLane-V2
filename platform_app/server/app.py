@@ -61,9 +61,9 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing database...")
     await init_db()
     task = None
-    # Small setups can run the worker in this process. Repository tests need their own process,
-    # so a busy or stuck test run cannot slow the web server down.
-    if os.environ.get("WORKER_IN_WEB", "true").lower() == "true" and not worker.run_tests_enabled():
+    # Small setups can run the worker in this process. Off unless asked for: next to a separate
+    # worker that runs repository tests, this one would pass changes without running them.
+    if os.environ.get("WORKER_IN_WEB", "false").lower() == "true" and not worker.run_tests_enabled():
         try:
             configured = load_config() is not None
         except (GitHubError, OSError, ValueError) as e:

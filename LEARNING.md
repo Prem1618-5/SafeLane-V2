@@ -105,3 +105,9 @@ ends and another one takes over.
 Many people share one server, so each must see only their own repositories. SafeLane asks GitHub who can write to what,
 and a repository you cannot see looks exactly like one that does not exist.
 - **In the code:** `platform_app/server/services/access.py`.
+
+## 19. A check describes the past
+A pass compares the change with the main branch **at that moment**. If a security fix lands on main afterwards, an older
+pull request can look clean and still undo it.
+- **Fix:** require branches to be up to date before merging, so every change is checked against the newest code.
+- **Q:** Can your tool enforce that? **A:** No, it is a GitHub setting. SafeLane detects that it is off and says so.

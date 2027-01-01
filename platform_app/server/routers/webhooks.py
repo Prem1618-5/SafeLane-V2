@@ -15,7 +15,7 @@ import os
 from fastapi import APIRouter, HTTPException, Request
 
 from platform_app.server.services import db, jobs
-from platform_app.server.services.github_app import CHECKS, AppConfig, GitHubError, load_config, repo_token, request as github
+from platform_app.server.services.github_app import CHECKS, READ, AppConfig, GitHubError, load_config, repo_token, request as github
 
 logger = logging.getLogger("safelane.webhooks")
 router = APIRouter()
@@ -29,6 +29,10 @@ def check_name(base_ref: str | None, default_branch: str | None) -> str:
     could earn a pass that also unlocks the same commit for the main branch. So only PRs into
     the default branch use the plain name that the default branch should require."""
     return CHECK if base_ref and base_ref == default_branch else f"{CHECK} ({base_ref or 'unknown base'})"
+
+
+def is_fork(pr: dict) -> bool:
+    return (pr["head"].get("repo") or {}).get("id") != (pr["base"].get("repo") or {}).get("id")
 
 
 async def _read_body(request: Request) -> bytes:
@@ -78,13 +82,14 @@ async def _pull_request(config: AppConfig, data: dict, delivery: str) -> str:
         return "ignored"
     base = pr["base"]["ref"]
     job = await jobs.enqueue(delivery, repo_id=reg.id, pr_number=pr["number"], head_sha=pr["head"]["sha"], base_ref=base,
-                             check_name=check_name(base, data["repository"].get("default_branch")))
+                             check_name=check_name(base, data["repository"].get("default_branch")),
+                             actor=data["sender"]["login"], from_fork=is_fork(pr))
     return "queued" if job else "duplicate"
 
 
 async def _again(old: db.Job, delivery: str) -> int | None:
     return await jobs.enqueue(delivery, repo_id=old.repo_id, pr_number=old.pr_number, head_sha=old.head_sha,
-                              base_ref=old.base_ref, check_name=old.check_name)
+                              base_ref=old.base_ref, check_name=old.check_name, actor=old.actor, from_fork=old.from_fork)
 
 
 async def _own_job(config: AppConfig, data: dict) -> tuple[db.Registration, db.Job] | None:
@@ -119,10 +124,10 @@ async def _accept(config: AppConfig, reg: db.Registration, job: db.Job, run: dic
     try:
         token = await repo_token(config, reg.installation_id, reg.github_repo_id, CHECKS)
         role = (await github(token, "GET", f"/repos/{reg.owner}/{reg.repo}/collaborators/{who}/permission")).json()
-        pr = await db.get_pr_record(reg.id, job.pr_number)
-        own = bool(pr and pr.author == who)
-        allowed = role.get("permission") == "admin" or role.get("role_name") == "maintain"
-        if not allowed or (own and os.environ.get("REQUIRE_SECOND_PERSON", "false").lower() == "true"):
+        involved = await _involved(config, reg, job)
+        own = who in involved
+        second = os.environ.get("REQUIRE_SECOND_PERSON", "false").lower() == "true"
+        if role.get("permission") != "admin" or (second and (own or None in involved)):
             await db.save_activity_event(reg.id, "accept_refused", {"by": who, "sha": job.head_sha, "pr": job.pr_number})
             return "refused"
         # Recorded first: an acceptance that could not be written down must not happen.
@@ -138,6 +143,22 @@ async def _accept(config: AppConfig, reg: db.Registration, job: db.Job, run: dic
         logger.error("Could not accept: %s", e)
         return "failed"
     return "accepted"
+
+
+async def _involved(config: AppConfig, reg: db.Registration, job: db.Job) -> set[str | None]:
+    """Everyone with a hand in this commit: who pushed it, who opened a pull request with it, and
+    who wrote the commits. None means someone is unknown."""
+    token = await repo_token(config, reg.installation_id, reg.github_repo_id, READ)
+    repo = f"/repos/{reg.owner}/{reg.repo}"
+    people: set[str | None] = set(await jobs.actors(reg.id, job.head_sha))
+    for pr in (await github(token, "GET", f"{repo}/commits/{job.head_sha}/pulls", params={"per_page": 100})).json():
+        people.add((pr.get("user") or {}).get("login"))
+    commits = (await github(token, "GET", f"{repo}/pulls/{job.pr_number}/commits", params={"per_page": 100})).json()
+    for commit in commits:
+        people.add((commit.get("author") or {}).get("login"))
+    if len(commits) == 100:
+        people.add(None)  # there may be more
+    return people
 
 
 async def _check_suite(config: AppConfig, data: dict, delivery: str) -> str:

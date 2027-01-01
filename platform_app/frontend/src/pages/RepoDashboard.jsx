@@ -89,7 +89,7 @@ export default function RepoDashboard() {
               <GateLabel status={data.gate_status} />
               {data.gate_status && data.gate_status !== 'required' && (
                 <p className="mt-2 text-sm text-slate-600">
-                  On GitHub, open Settings, then Rules, and require the status check <strong>SafeLane</strong> with SafeLane as its source.
+                  On GitHub, open Settings, then Rules, and require the status check <strong>SafeLane</strong> with your App as its source. Also require branches to be up to date before merging.
                 </p>
               )}
             </div>

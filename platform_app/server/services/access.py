@@ -39,7 +39,12 @@ async def visible_repo_ids(github_id: int) -> set[int]:
     try:
         ids = set()
         for installation in await _pages(token, "/user/installations", "installations"):
-            repos = await _pages(token, f"/user/installations/{installation['id']}/repositories", "repositories")
+            try:
+                repos = await _pages(token, f"/user/installations/{installation['id']}/repositories", "repositories")
+            except GitHubError as e:
+                if e.status in (403, 404):  # suspended, or this organization needs a fresh sign-in: show none of its
+                    continue
+                raise
             ids |= {r["id"] for r in repos if r.get("permissions", {}).get("push") is True}
     except (GitHubError, KeyError, TypeError, ValueError) as e:
         raise HTTPException(status_code=401, detail="GitHub did not confirm your access. Please sign in again.") from e

@@ -2,7 +2,8 @@
 
 v2 analysed inside the web request and lost everything on a restart. Here a webhook only writes a
 row. A worker claims it with a lease; if the worker dies, the lease runs out and the job is tried
-again. Nothing is ever dropped quietly: a job that keeps failing ends as a failed check.
+again. A job that keeps failing ends as a failed check, and if even that cannot be posted, the
+worker's regular sweep finds the pull request again.
 """
 from __future__ import annotations
 
@@ -15,7 +16,8 @@ from platform_app.server.services import db
 from platform_app.server.services.db import Job
 
 LEASE = timedelta(minutes=5)
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3  # to analyse
+MAX_REPORTS = 12  # in total, to at least report the failure; about half a day with the growing pauses
 
 
 def now() -> datetime:
@@ -68,7 +70,7 @@ async def retry(job: Job, error: str) -> None:
     """Put a job back, to be tried again after a growing pause."""
     async with db.async_session() as session:
         await session.execute(update(Job).where(Job.id == job.id, Job.status == "running").values(
-            status="queued", error=error, lease_until=now() + timedelta(seconds=30 * job.attempts)))
+            status="queued", error=error, lease_until=now() + timedelta(seconds=min(3600, 30 * 2 ** (job.attempts - 1)))))
         await session.commit()
 
 
@@ -92,7 +94,20 @@ async def latest_for_commit(repo_id: int, head_sha: str) -> list[Job]:
         return list((await session.execute(select(Job).where(Job.id.in_(newest)))).scalars())
 
 
-async def count_today(repo_id: int) -> int:
+async def latest_for_pr(repo_id: int, pr_number: int, head_sha: str, check_name: str) -> Job | None:
+    async with db.async_session() as session:
+        return (await session.execute(select(Job).where(
+            Job.repo_id == repo_id, Job.pr_number == pr_number, Job.head_sha == head_sha, Job.check_name == check_name)
+            .order_by(Job.id.desc()).limit(1))).scalars().first()
+
+
+async def actors(repo_id: int, head_sha: str) -> list[str | None]:
+    async with db.async_session() as session:
+        return list((await session.execute(select(Job.actor).where(Job.repo_id == repo_id, Job.head_sha == head_sha))).scalars())
+
+
+async def count_today(repo_id: int, from_fork: bool) -> int:
+    """Runs in the last day. Forks are counted apart, so outsiders cannot use up the team's runs."""
     async with db.async_session() as session:
         return (await session.execute(select(func.count(Job.id)).where(
-            Job.repo_id == repo_id, Job.status != "superseded", Job.created_at > now() - timedelta(days=1)))).scalar() or 0
+            Job.repo_id == repo_id, Job.from_fork == from_fork, Job.status != "superseded", Job.created_at > now() - timedelta(days=1)))).scalar() or 0

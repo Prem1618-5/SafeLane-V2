@@ -11,6 +11,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -21,7 +22,11 @@ CHECKS = {"checks": "write", "metadata": "read"}
 
 
 class GitHubError(RuntimeError):
-    """GitHub could not be asked, or said no."""
+    """GitHub could not be asked, or said no. `status` is its HTTP answer, if there was one."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -57,7 +62,7 @@ async def request(token: str, method: str, path: str, ok: tuple[int, ...] = (200
     except httpx.HTTPError as e:
         raise GitHubError(f"Could not reach GitHub ({type(e).__name__}).") from e
     if response.status_code not in ok:
-        raise GitHubError(f"GitHub answered HTTP {response.status_code} to {method} {path.split('?')[0]}.")
+        raise GitHubError(f"GitHub answered HTTP {response.status_code} to {method} {path.split('?')[0]}.", response.status_code)
     return response
 
 
@@ -95,16 +100,29 @@ def git_environment(token: str) -> dict[str, str]:
                    "GIT_TERMINAL_PROMPT": "0", "HOME": "/nonexistent"}
 
 
+async def branch_info(token: str, full_name: str, branch: str) -> dict:
+    return (await request(token, "GET", f"/repos/{full_name}/branches/{quote(branch, safe='')}")).json()
+
+
+REQUIRED = "required"
+
+
 async def gate_status(token: str, full_name: str, branch: str, check: str, app_id: int) -> str:
-    """Whether this check really stops a merge into `branch`: "required", "required by name only"
-    (anyone with write access could fake it), "not required", or "unknown"."""
+    """Whether this check really stops a merge into `branch`. Only REQUIRED is the full protection.
+
+    A pass describes a change against the branch as it was. If the branch moves on, merging can
+    give a different result, such as undoing a fix that landed in between. So the branch must also
+    demand that pull requests are up to date."""
     found: list[int | None] = []
+    strict = False
     try:
-        rules = (await request(token, "GET", f"/repos/{full_name}/rules/branches/{branch}", params={"per_page": 100})).json()
+        rules = (await request(token, "GET", f"/repos/{full_name}/rules/branches/{quote(branch, safe='')}", params={"per_page": 100})).json()
         for rule in rules:
             if rule.get("type") == "required_status_checks":
-                found += [c.get("integration_id") for c in rule["parameters"]["required_status_checks"] if c["context"] == check]
-        info = (await request(token, "GET", f"/repos/{full_name}/branches/{branch}")).json()
+                mine = [c.get("integration_id") for c in rule["parameters"]["required_status_checks"] if c["context"] == check]
+                found += mine
+                strict |= app_id in mine and rule["parameters"].get("strict_required_status_checks_policy") is True
+        info = await branch_info(token, full_name, branch)
         for c in info.get("protection", {}).get("required_status_checks", {}).get("checks", []):
             if c.get("context") == check:
                 found.append(c.get("app_id"))
@@ -112,5 +130,5 @@ async def gate_status(token: str, full_name: str, branch: str, check: str, app_i
         if not found:
             return "unknown"
     if app_id in found:
-        return "required"
-    return "required by name only" if found else "not required"
+        return REQUIRED if strict else "required, but a pull request that is behind the branch can still merge"
+    return "required by name only, so anyone who can push could fake it" if found else "not required"

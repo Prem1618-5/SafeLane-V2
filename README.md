@@ -99,7 +99,8 @@ sudo apt-get update && sudo apt-get install -y runsc
 ## GitHub App: a check that can block a merge
 
 The App checks every pull request in the repositories you choose, and reports a pass or fail. It can read code and pull
-requests and write checks, and nothing else. SafeLane never stores a token for your code.
+requests and write checks, and nothing else. The App's own tokens last under an hour and are never stored. When you sign
+in to the dashboard, your sign-in token is stored encrypted, and signing out deletes it.
 
 You need a server with a public https address. For a try-out, a tunnel to your computer works, such as
 `cloudflared tunnel --url http://localhost:8000`.
@@ -113,15 +114,16 @@ uvicorn platform_app.server.app:app --env-file .env --port 8000
 ```
 
 1. Install the App on a repository from the link the setup shows at the end.
-2. Open a pull request. A **SafeLane** check appears on it.
+2. Open a pull request. A **SafeLane** check appears on it. Pull requests that were already open are picked up within ten minutes.
 3. To let it block merges, open the repository's Settings, then Rules, and require the status check `SafeLane` with your
-   App as its source. Until then the check says it cannot stop a merge. Private repositories may need a paid GitHub plan
+   App as its source. Also require branches to be **up to date before merging**: a pass describes the change against the
+   branch as it was. Until both are on, the check says the branch is not fully protected. Private repositories may need a paid GitHub plan
    for this.
 
 **When the check fails**, a repository admin can press **Accept the risk** on GitHub. It applies to that commit only, and
-their name is recorded. Set `REQUIRE_SECOND_PERSON=true` so nobody can accept their own change.
+their name is recorded. Set `REQUIRE_SECOND_PERSON=true` so nobody who pushed, opened or wrote the change can accept it.
 
-**To also run each repository's tests**, set `RUN_REPO_TESTS=true` and start a worker on a Linux machine with gVisor:
+**To also run each repository's tests**, set `RUN_REPO_TESTS=true` and `WORKER_IN_WEB=false`, and start a worker on a Linux machine with gVisor:
 `python -m platform_app.run_worker`. It reads the same `.env` and must reach the same database.
 
 Pull requests into other branches get a check named `SafeLane (branch)`. Merge queues are not supported yet.

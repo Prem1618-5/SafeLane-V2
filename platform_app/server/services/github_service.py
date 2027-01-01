@@ -43,6 +43,14 @@ async def exchange_code_for_token(code: str, code_verifier: str | None = None) -
         return token
 
 
+async def revoke_token(token: str) -> None:
+    """Ask GitHub to end a user's token now instead of when it expires."""
+    client_id, secret = os.environ.get("GITHUB_CLIENT_ID", ""), os.environ.get("GITHUB_CLIENT_SECRET", "")
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.request("DELETE", f"{GITHUB_API_BASE}/applications/{client_id}/token", auth=(client_id, secret),
+                             json={"access_token": token}, headers={"Accept": "application/vnd.github+json"})
+
+
 async def get_github_user(token: str) -> dict:
     """Fetch the authenticated user's profile from GitHub."""
     async with httpx.AsyncClient() as client:

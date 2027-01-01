@@ -14,13 +14,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from platform_app.server.routers.webhooks import CHECK, check_name
+from platform_app.server.routers.webhooks import CHECK, check_name, is_fork
 from platform_app.server.services import db, jobs
 from platform_app.server.services.github_app import (
-    CHECKS, READ, AppConfig, GitHubError, gate_status, git_environment, load_config, repo_token, request,
+    CHECKS, READ, REQUIRED, AppConfig, GitHubError, branch_info, gate_status, git_environment, load_config, repo_token, request,
 )
 from safelane import diffs
 from safelane.ai.config import state_dir
@@ -35,6 +36,7 @@ logger = logging.getLogger("safelane.worker")
 
 GIT_BASE = "https://github.com"
 FETCH_SECONDS = 180
+SWEEP_SECONDS = 600
 MAX_ANNOTATIONS = 50  # GitHub's limit per request
 
 
@@ -80,21 +82,23 @@ def decide(report: VerdictReport, tests: Comparison | None) -> Outcome:
     lines = [f"{f.severity}: {plain(f.evidence)} (`{plain(f.file or 'unknown')}`)" for f in report.security_findings]
     lines += [f"{r.label}: {plain(x)}" for r in report.evidence_results if r.status != "pass" and r.analysed for x in r.findings[:10]]
     if tests:
-        fair = tests.exit_code == 1
-        blocked |= fair
+        worse = tests.exit_code == 1
+        blocked |= worse
         lines.append(f"Tests: {len(tests.before.passed)} passed before, {len(tests.after.passed)} pass now.")
-        if fair:
+        if worse:
             lines += [f"Test broken: {plain(x)}" for x in tests.broken[:20]] + [f"Test gone or skipped: {plain(x)}" for x in tests.dropped[:20]]
         else:
             reasons += [f"Tests, {plain(x)}" for x in tests.not_analysed]
+            if tests.exit_code != 0 and not tests.not_analysed:
+                reasons.append("Tests: no clear result.")
     else:
         lines.append("Tests: not run by SafeLane.")
     if blocked:
         outcome = Outcome("failure", "Blocked")
-    elif report.decision == "inconclusive" or reasons:
-        outcome = Outcome("failure", "Could not analyse everything")
-    else:
+    elif report.decision == "greenlight" and not reasons:  # the only way to pass
         outcome = Outcome("success", "No blocking problem found in the checks that ran")
+    else:
+        outcome = Outcome("failure", "Could not analyse everything")
     outcome.lines = reasons + lines
     for f in report.security_findings:
         path, _, line = (f.file or "").rpartition(":")
@@ -106,8 +110,9 @@ def decide(report: VerdictReport, tests: Comparison | None) -> Outcome:
 
 def _check_body(outcome: Outcome, gate: str | None, url: str | None) -> dict:
     summary = "\n".join(f"- {x}" for x in outcome.lines)[:60_000]
-    if gate and gate != "required":
-        summary = f"> **This check cannot stop a merge yet** ({gate}). Require it in the branch's rules.\n\n{summary}"
+    if gate and gate != REQUIRED:
+        summary = (f"> **This check cannot fully protect the branch yet:** {gate}. In the branch's rules, require `{CHECK}` from this "
+                   f"App, and require branches to be up to date before merging.\n\n{summary}")
     summary += "\n\nSafeLane reports what it checked. A pass does not mean the change is secure."
     body = {"status": "completed", "conclusion": outcome.conclusion, "output": {
         "title": outcome.title, "summary": summary, "annotations": outcome.annotations[:MAX_ANNOTATIONS]}}
@@ -127,14 +132,16 @@ async def _pull(token: str, name: str, job: db.Job) -> dict:
     if (pr["head"]["sha"], base) != (job.head_sha, job.base_ref):
         # Events can arrive out of order. Make sure the current state gets its own job.
         await jobs.enqueue(f"follow-up:{job.id}", repo_id=job.repo_id, pr_number=job.pr_number, head_sha=pr["head"]["sha"],
-                           base_ref=base, check_name=check_name(base, pr["base"]["repo"].get("default_branch")))
+                           base_ref=base, check_name=check_name(base, pr["base"]["repo"].get("default_branch")), from_fork=is_fork(pr))
         raise Outdated
     return pr
 
 
-async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, pr: dict, token: str) -> tuple[Outcome, str | None]:
+async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, updated_at: str, token: str) -> tuple[Outcome, str | None]:
     name = f"{reg.owner}/{reg.repo}"
-    compared = (await request(token, "GET", f"/repos/{name}/compare/{pr['base']['sha']}...{job.head_sha}", params={"per_page": 1})).json()
+    # The branch as it is now. The PR's own record of its base can be older.
+    tip = (await branch_info(token, name, job.base_ref))["commit"]["sha"]
+    compared = (await request(token, "GET", f"/repos/{name}/compare/{tip}...{job.head_sha}", params={"per_page": 1})).json()
     start = compared["merge_base_commit"]["sha"]
     with tempfile.TemporaryDirectory(prefix="safelane-job-") as tmp:
         folder = Path(tmp, "repo.git")
@@ -142,7 +149,7 @@ async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, pr: dict
         diff = await asyncio.to_thread(diff_commits, folder, start, job.head_sha)
         listing = await asyncio.to_thread(git, folder, "ls-tree", "-r", "-z", "--name-only", job.head_sha)
         report = await orchestrate(
-            PRPayload(pr_number=job.pr_number, repo=name, diff=diff, head_sha=job.head_sha, timestamp=pr["updated_at"],
+            PRPayload(pr_number=job.pr_number, repo=name, diff=diff, head_sha=job.head_sha, timestamp=updated_at,
                       changed_files=[c.path for c in diffs.parse(diff)]),
             RepoContext(registration_id=str(reg.id), owner=reg.owner, repo=reg.repo, paths=set(listing.split("\0")),
                         rollback_strategy=reg.rollback_strategy or "branch"))
@@ -170,31 +177,73 @@ async def run_job(config: AppConfig, job: db.Job) -> None:
     try:
         token = await repo_token(config, reg.installation_id, reg.github_repo_id, READ)
         pr = await _pull(token, f"{reg.owner}/{reg.repo}", job)
-        checks = await repo_token(config, reg.installation_id, reg.github_repo_id, CHECKS)
-        if not job.check_run_id:
-            started = await request(checks, "POST", runs, json={
-                "name": job.check_name, "head_sha": job.head_sha, "status": "in_progress", "external_id": str(job.id),
-                **({"details_url": url} if url else {})})
-            job.check_run_id = started.json()["id"]
-            await jobs.set_check_run(job.id, job.check_run_id)
-        if await jobs.count_today(reg.id) > daily_limit():
-            outcome = Outcome("failure", "Daily limit reached", ["This repository used all of today's runs. Re-run this check tomorrow."])
+        checks = await _start_check(config, reg, job, url)
+        if await jobs.count_today(reg.id, job.from_fork) > daily_limit():
+            outcome = Outcome("failure", "Daily limit reached", ["All of today's runs are used" + (" for pull requests from forks." if job.from_fork else ".") + " Re-run this check tomorrow."])
         else:
-            outcome, gate = await analyse(config, reg, job, pr, token)
+            outcome, gate = await analyse(config, reg, job, pr["updated_at"], token)
         await request(checks, "PATCH", f"{runs}/{job.check_run_id}", json=_check_body(outcome, gate, url))
         await jobs.finish(job.id, "done")
     except Outdated:
         await jobs.finish(job.id, "superseded")
     except Exception as e:
         logger.exception("Job %s failed (attempt %s)", job.id, job.attempts)
-        if job.attempts < jobs.MAX_ATTEMPTS:
-            return await jobs.retry(job, type(e).__name__)
         reason = str(e) if isinstance(e, GitHubError) else f"Internal error ({type(e).__name__})."
-        await jobs.finish(job.id, "failed", reason)
-        if job.check_run_id:
-            checks = await repo_token(config, reg.installation_id, reg.github_repo_id, CHECKS)
-            await request(checks, "PATCH", f"{runs}/{job.check_run_id}",
-                          json=_check_body(Outcome("failure", "Could not analyse", [plain(reason)]), None, url))
+        if job.attempts < jobs.MAX_ATTEMPTS:
+            await jobs.retry(job, reason)
+        else:
+            await report_failure(config, reg, job, reason)
+
+
+async def _start_check(config: AppConfig, reg: db.Registration, job: db.Job, url: str | None) -> str:
+    """Make sure the check exists on GitHub, and return a token that can complete it."""
+    token = await repo_token(config, reg.installation_id, reg.github_repo_id, CHECKS)
+    if not job.check_run_id:
+        started = await request(token, "POST", f"/repos/{reg.owner}/{reg.repo}/check-runs", json={
+            "name": job.check_name, "head_sha": job.head_sha, "status": "in_progress", "external_id": str(job.id),
+            **({"details_url": url} if url else {})})
+        job.check_run_id = started.json()["id"]
+        await jobs.set_check_run(job.id, job.check_run_id)
+    return token
+
+
+async def report_failure(config: AppConfig, reg: db.Registration, job: db.Job, reason: str) -> None:
+    """Tell GitHub the analysis failed. The job ends only once GitHub has the answer."""
+    try:
+        token = await _start_check(config, reg, job, None)
+        await request(token, "PATCH", f"/repos/{reg.owner}/{reg.repo}/check-runs/{job.check_run_id}",
+                      json=_check_body(Outcome("failure", "Could not analyse", [plain(reason)]), None, None))
+    except Exception:
+        logger.exception("Job %s: could not report the failure", job.id)
+        if job.attempts < jobs.MAX_REPORTS:
+            return await jobs.retry(job, reason)
+    await jobs.finish(job.id, "failed", reason)
+
+
+async def sweep(config: AppConfig) -> None:
+    """Queue every open pull request that has no answer: those opened before the App was installed,
+    and any whose event was lost while this server was down."""
+    for reg in await db.list_active_app_repos():
+        try:
+            token = await repo_token(config, reg.installation_id, reg.github_repo_id, READ)
+            for page in range(1, 11):
+                prs = (await request(token, "GET", f"/repos/{reg.owner}/{reg.repo}/pulls",
+                                     params={"state": "open", "per_page": 100, "page": page})).json()
+                for pr in prs:
+                    base, sha = pr["base"]["ref"], pr["head"]["sha"]
+                    name = check_name(base, pr["base"]["repo"].get("default_branch"))
+                    last = await jobs.latest_for_pr(reg.id, pr["number"], sha, name)
+                    if last and last.status in ("queued", "running", "done"):
+                        continue
+                    # The date in the key allows one new try a day for a job that failed.
+                    await jobs.enqueue(f"sweep:{reg.id}:{pr['number']}:{sha}:{name}:{jobs.now():%Y-%m-%d}", repo_id=reg.id,
+                                       pr_number=pr["number"], head_sha=sha, base_ref=base, check_name=name, from_fork=is_fork(pr))
+                    await db.save_pr_record(registration_id=reg.id, pr_number=pr["number"], title=str(pr["title"])[:500],
+                                            state=pr["state"], head_sha=sha, author=(pr.get("user") or {}).get("login"))
+                if len(prs) < 100:
+                    break
+        except Exception as e:  # one repository must not stop the others
+            logger.warning("Sweep of %s/%s failed: %s", reg.owner, reg.repo, e)
 
 
 async def _keep_lease(job_id: int) -> None:
@@ -208,8 +257,12 @@ async def step(config: AppConfig) -> bool:
     job = await jobs.claim()
     if not job:
         return False
-    if job.attempts > jobs.MAX_ATTEMPTS:  # it took a worker down every time
-        await jobs.finish(job.id, "failed", "The worker stopped while running this job.")
+    if job.attempts > jobs.MAX_ATTEMPTS:  # analysing it failed or took a worker down every time
+        reg = await db.get_registration_by_id(job.repo_id)
+        if reg and reg.is_active:
+            await report_failure(config, reg, job, job.error or "The worker stopped while running this job.")
+        else:
+            await jobs.finish(job.id, "superseded")
         return True
     lease = asyncio.create_task(_keep_lease(job.id))
     try:
@@ -224,8 +277,12 @@ async def loop() -> None:
     if not config:
         raise SystemExit("The GitHub App is not set up. Run: python -m platform_app.setup_github_app")
     logger.info("Worker started. Repository tests: %s", "on" if run_tests_enabled() else "off")
+    next_sweep = 0.0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_SECONDS
+                await sweep(config)
             busy = await step(config)
         except Exception:
             logger.exception("Worker step failed")

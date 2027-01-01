@@ -35,10 +35,12 @@ class GitHub:
     def __init__(self, origin):
         self.origin, self.checks, self.calls, self.fail = origin, {}, [], {}
         self.pr = {"number": 5, "title": "Change", "state": "open", "updated_at": "2026-09-02T12:00:00Z", "user": {"login": "author"},
-                   "head": {"sha": ""}, "base": {"ref": "main", "sha": "", "repo": {"default_branch": "main"}}}
+                   "head": {"sha": "", "repo": {"id": 100}},
+                   "base": {"ref": "main", "sha": "", "repo": {"id": 100, "default_branch": "main"}}}
         self.roles = {"boss": "admin", "author": "admin", "dev": "write"}
-        self.rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "SafeLane", "integration_id": APP_ID}]}}]
-        self.user_repos = {}
+        self.rules = [{"type": "required_status_checks", "parameters": {
+            "strict_required_status_checks_policy": True, "required_status_checks": [{"context": "SafeLane", "integration_id": APP_ID}]}}]
+        self.user_repos, self.same_commit, self.commit_authors = {}, [], ["author"]
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.origin), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
@@ -68,7 +70,9 @@ class GitHub:
         if path.startswith("/user/"):
             repos = self.user_repos.get(token, [])
             if path == "/user/installations":
-                return httpx.Response(200, json={"installations": [{"id": 1}] if repos else []})
+                return httpx.Response(200, json={"installations": [{"id": 2}, {"id": 1}] if repos else []})
+            if path == "/user/installations/2/repositories":
+                return httpx.Response(403)  # a suspended installation
             return httpx.Response(200, json={"repositories": repos})
         installation, repo_ids, granted = json.loads(token)
         assert (installation, repo_ids) == (1, [100]), "token is not limited to the repository"
@@ -87,10 +91,16 @@ class GitHub:
             return httpx.Response(200, json=self.pr)
         if m := re.fullmatch(r"/compare/(\w+)\.\.\.(\w+)", rest):
             return httpx.Response(200, json={"merge_base_commit": {"sha": self.git("merge-base", m[1], m[2])}})
+        if rest == "/pulls":
+            return httpx.Response(200, json=[self.pr])
+        if rest == "/pulls/5/commits":
+            return httpx.Response(200, json=[{"author": {"login": a} if a else None} for a in self.commit_authors])
+        if m := re.fullmatch(r"/commits/(\w+)/pulls", rest):
+            return httpx.Response(200, json=[self.pr, *self.same_commit])
         if rest == "/rules/branches/main":
             return httpx.Response(200, json=self.rules)
-        if rest == "/branches/main":
-            return httpx.Response(200, json={"protection": {"required_status_checks": {"checks": []}}})
+        if m := re.fullmatch(r"/branches/(\w+)", rest):
+            return httpx.Response(200, json={"commit": {"sha": self.git("rev-parse", m[1])}, "protection": {"required_status_checks": {"checks": []}}})
         return httpx.Response(404)
 
     @property
@@ -121,6 +131,7 @@ async def hub(tmp_path, monkeypatch):
     fake.commit(calc_py="def add(a, b):\n    return a + b\n",
                 tests__test_calc_py="from calc import add\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_zero():\n    assert add(0, 0) == 0\n")
     fake.pr["base"]["sha"] = fake.pr["head"]["sha"]
+    fake.git("branch", "side")
     fake.git("checkout", "-qb", "work")
     monkeypatch.setattr(github_app, "make_client", lambda: httpx.AsyncClient(base_url=github_app.API, transport=httpx.MockTransport(fake)))
     monkeypatch.setattr(worker, "GIT_BASE", f"file://{tmp_path}/git")
@@ -139,7 +150,8 @@ async def send(event, data, delivery=None, secret=SECRET, **headers):
         return await client.post("/webhooks/github", content=body, headers=headers)
 
 
-REPO = {"installation": {"id": 1}, "repository": {"id": 100, "name": "app", "owner": {"login": "acme"}, "default_branch": "main"}}
+REPO = {"installation": {"id": 1}, "repository": {"id": 100, "name": "app", "owner": {"login": "acme"}, "default_branch": "main"},
+        "sender": {"login": "author", "type": "User"}}
 
 
 def pr_event(hub, action="synchronize", **extra):
@@ -177,7 +189,7 @@ async def test_clean_change_passes(hub):
     check = await run_pr(hub, calc_py="def add(a, b):\n    return b + a\n")
     assert (check["name"], check["conclusion"], check["head_sha"]) == ("SafeLane", "success", hub.pr["head"]["sha"])
     assert "Tests: not run" in check["output"]["summary"] and "does not mean the change is secure" in check["output"]["summary"]
-    assert "cannot stop a merge" not in check["output"]["summary"]
+    assert "cannot fully protect" not in check["output"]["summary"]
     assert "actions" not in check
     reg = (await db.list_app_repos({100}))[0]
     assert reg.gate_status == "required" and (await db.get_analysis_by_pr(reg.id, 5)).decision == "greenlight"
@@ -305,17 +317,88 @@ async def test_an_outage_is_retried_then_reported(hub):
     assert (await all_jobs())[0].status == "failed"
 
 
-async def test_a_dead_workers_job_is_picked_up_but_not_forever(hub):
+async def skip_pauses():
+    async with db.async_session() as session:
+        await session.execute(update(db.Job).where(db.Job.status.in_(["queued", "running"])).values(lease_until=jobs.now() - timedelta(seconds=1)))
+        await session.commit()
+
+
+async def test_a_job_that_kills_its_worker_still_ends_as_a_failed_check(hub):
     hub.commit(calc_py="x = 1\n")
     await send("pull_request", pr_event(hub))
     for _ in range(jobs.MAX_ATTEMPTS):
         assert (await jobs.claim()).id == 1
         assert await jobs.claim() is None  # leased
-        async with db.async_session() as session:
-            await session.execute(update(db.Job).values(lease_until=jobs.now() - timedelta(seconds=1)))
-            await session.commit()
+        await skip_pauses()
     await work()
-    assert (await all_jobs())[0].status == "failed" and hub.checks == {}
+    assert (await all_jobs())[0].status == "failed" and hub.check["conclusion"] == "failure"
+
+
+@pytest.mark.parametrize("down", ["check-runs", "access_tokens", "PATCH"])
+async def test_a_failure_is_reported_once_github_is_back(hub, down):
+    hub.fail |= {down: 503, "GET .*/compare": 503}
+    hub.commit(calc_py="x = 1\n")
+    await send("pull_request", pr_event(hub))
+    for _ in range(jobs.MAX_ATTEMPTS + 2):
+        await work()
+        await skip_pauses()
+    assert (await all_jobs())[0].status == "queued" and all(c.get("conclusion") is None for c in hub.checks.values())
+    hub.fail.clear()
+    await work()
+    assert len(hub.checks) == 1 and hub.check["conclusion"] == "failure" and (await all_jobs())[0].status == "failed"
+
+
+async def test_sweep_finds_pull_requests_without_an_answer_once(hub):
+    hub.commit(calc_py="x = 1\n")
+    await send("installation", {"action": "created", "installation": {"id": 1}, "repositories": [{"id": 100, "full_name": "acme/app"}]})
+    config = github_app.load_config()
+    for _ in range(2):
+        await worker.sweep(config)
+        await work()
+    assert len(hub.checks) == 1 and hub.check["conclusion"] == "success"
+
+
+async def test_the_change_is_compared_with_the_branch_as_it_is_now(hub):
+    """A fix lands on main while an older branch quietly undoes it. Against the old base nothing is visible."""
+    hub.git("checkout", "-q", "main")
+    hub.commit(calc_py="FIXED = True\n")
+    hub.git("checkout", "-qB", "work")
+    check = await run_pr(hub, calc_py="key = 'AKIA" + "IOSFODNN7EXAMPLE'\n")
+    tip = hub.git("rev-parse", "main")
+    assert hub.pr["base"]["sha"] != tip and any(f"/compare/{tip}..." in path for _, path, _ in hub.calls)
+    assert check["conclusion"] == "failure"
+
+
+async def test_web_server_does_not_start_a_second_worker_unasked(hub, monkeypatch):
+    from platform_app.server import app as web
+    started = []
+
+    async def loop():
+        started.append(1)
+    monkeypatch.setattr(worker, "loop", loop)
+    for value, expected in ((None, 0), ("true", 1)):
+        monkeypatch.setenv("WORKER_IN_WEB", value) if value else monkeypatch.delenv("WORKER_IN_WEB", raising=False)
+        async with web.lifespan(web.app):
+            await __import__("asyncio").sleep(0)
+        assert len(started) == expected
+
+
+@pytest.mark.parametrize("decision,code,passes", [("greenlight", 0, True), ("greenlight", None, True), ("greenlight", 2, False), ("something new", 0, False)])
+def test_only_a_clear_pass_passes(decision, code, passes):
+    report = SimpleNamespace(decision=decision, not_analysed=[], security_findings=[], evidence_results=[])
+    run = SimpleNamespace(passed={"a"})
+    tests = None if code is None else SimpleNamespace(exit_code=code, before=run, after=run, not_analysed=[], broken=[], dropped=[])
+    assert (worker.decide(report, tests).conclusion == "success") is passes
+
+
+async def test_forks_cannot_use_up_the_teams_runs(hub, monkeypatch):
+    monkeypatch.setenv("MAX_RUNS_PER_REPO_PER_DAY", "1")
+    hub.pr["head"]["repo"] = {"id": 999}
+    for i in range(2):
+        check = await run_pr(hub, calc_py=f"x = {i}\n")
+    assert check["output"]["title"] == "Daily limit reached" and "from forks" in check["output"]["summary"]
+    hub.pr["head"]["repo"] = {"id": 100}
+    assert (await run_pr(hub, calc_py="x = 5\n"))["conclusion"] == "success"
 
 
 async def test_daily_limit_is_a_failure(hub, monkeypatch):
@@ -327,11 +410,13 @@ async def test_daily_limit_is_a_failure(hub, monkeypatch):
 @pytest.mark.parametrize("rules,expected", [
     ([], "not required"),
     ([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "SafeLane"}]}}], "required by name only"),
+    ([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "SafeLane", "integration_id": APP_ID}]}}],
+     "required, but a pull request that is behind"),
 ])
 async def test_says_when_it_cannot_really_block(hub, rules, expected):
     hub.rules = rules
     check = await run_pr(hub, calc_py="x = 1\n")
-    assert f"cannot stop a merge yet** ({expected})" in check["output"]["summary"]
+    assert f"cannot fully protect the branch yet:** {expected}" in check["output"]["summary"]
 
 
 # ── Accepting the risk ──
@@ -371,12 +456,29 @@ async def test_bots_cannot_accept(blocked):
     assert (await send("check_run", data)).json()["status"] == "refused"
 
 
-async def test_accepting_your_own_change_is_labelled_or_forbidden(blocked, monkeypatch):
+@pytest.mark.parametrize("who,pushed_by,authors,other_pr", [
+    ("author", "author", ["author"], None),
+    ("boss", "boss", ["author"], None),  # pushed to someone else's pull request
+    ("boss", "author", ["boss"], None),  # wrote the commit
+    ("boss", "author", ["author"], "boss"),  # opened another pull request with the same commit
+    ("boss", "author", [None], None),  # someone GitHub cannot name
+])
+async def test_second_person_rule(hub, monkeypatch, who, pushed_by, authors, other_pr):
+    hub.commit(calc_py="key = 'AKIA" + "IOSFODNN7EXAMPLE'\n")
+    await send("pull_request", {**pr_event(hub), "sender": {"login": pushed_by, "type": "User"}})
+    await work()
+    hub.commit_authors, hub.same_commit = authors, [{"user": {"login": other_pr}}] if other_pr else []
     monkeypatch.setenv("REQUIRE_SECOND_PERSON", "true")
-    assert (await send("check_run", button(blocked, "author"))).json()["status"] == "refused"
+    assert (await send("check_run", button(hub, who))).json()["status"] == "refused"
     monkeypatch.setenv("REQUIRE_SECOND_PERSON", "false")
-    await send("check_run", button(blocked, "author"))
-    assert blocked.check["output"]["title"] == "Accepted by author, who also wrote the change"
+    await send("check_run", button(hub, who))
+    assert hub.check["conclusion"] == "success"
+    assert ("also" in hub.check["output"]["title"]) is (authors != [None])
+
+
+async def test_second_person_can_accept(blocked, monkeypatch):
+    monkeypatch.setenv("REQUIRE_SECOND_PERSON", "true")
+    assert (await send("check_run", button(blocked))).json()["status"] == "accepted"
 
 
 async def test_rerun_buttons(blocked):
@@ -414,6 +516,15 @@ async def test_v2_registrations_are_never_shown(hub):
     await db.upsert_user(1, "writer", auth_service.encrypt_token("writer"))
     hub.user_repos["writer"] = [{"id": 100, "permissions": {"push": True}}]
     assert (await dashboard("/repos", 1)).json() == [] and (await dashboard("/repos/1", 1)).status_code == 404
+
+
+async def test_signing_out_deletes_the_token(blocked):
+    from platform_app.server.app import app
+    await db.upsert_user(1, "writer", auth_service.encrypt_token("writer"))
+    headers = {"Authorization": "Bearer " + auth_service.create_jwt({"github_username": "u", "github_id": 1})}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        assert (await client.post("/api/auth/logout", headers=headers)).status_code == 200
+    assert (await db.get_user_by_github_id(1)).encrypted_token is None
 
 
 async def test_github_outage_shows_nothing(blocked):
