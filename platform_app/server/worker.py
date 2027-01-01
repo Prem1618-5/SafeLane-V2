@@ -9,6 +9,7 @@ change, in the gVisor sandbox. The sandbox never receives a token, a key or the 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import subprocess
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from platform_app.server.routers.webhooks import CHECK, check_name, is_fork
-from platform_app.server.services import db, jobs
+from platform_app.server.services import db, guards, jobs
 from platform_app.server.services.github_app import (
     CHECKS, READ, REQUIRED, AppConfig, GitHubError, branch_info, gate_status, git_environment, load_config, repo_token, request,
 )
@@ -27,8 +28,9 @@ from safelane import diffs
 from safelane.ai.config import state_dir
 from safelane.contracts import PRPayload, RepoContext, VerdictReport
 from safelane.core.check import diff_commits
+from safelane.core.memory import Guard, is_test_path
 from safelane.core.testrun import Comparison, compare_commits
-from safelane.core.workspace import git
+from safelane.core.workspace import git, git_bytes
 from safelane.fabric.controller import orchestrate
 from safelane.fabric.inputs import plain
 
@@ -74,6 +76,27 @@ def fetch(full_name: str, commits: list[str], token: str, folder: Path) -> None:
         raise GitHubError(f"Could not download the change (git exited with {e.returncode}).") from e
 
 
+def load_guards(full_name: str, records: list[db.GuardRecord], blobs: dict[str, str], head: str, token: str, folder: Path) -> list[Guard]:
+    """Read the remembered tests from git. Most are unchanged in this commit and already here; the
+    older versions of changed ones are fetched from the commits that taught them."""
+    path = {r.id: r.test.split("::", 1)[0] for r in records}
+    source = {r.id: head if blobs.get(path[r.id]) == r.blob else r.commit for r in records}
+    missing = sorted({c for c in source.values() if c != head})
+    for i in range(0, len(missing), 50):
+        try:
+            fetch(full_name, missing[i:i + 50], token, folder)
+        except GitHubError as e:
+            logger.warning("Could not fetch remembered tests: %s", e)  # they are then reported as unclear
+    found = []
+    for r in records:
+        try:
+            text = git_bytes(folder, "cat-file", "blob", f"{source[r.id]}:{path[r.id]}")
+        except RuntimeError:
+            text = None
+        found.append(Guard(r.test, text, r.note or f"PR #{r.pr_number}", str(r.id)))
+    return found
+
+
 def decide(report: VerdictReport, tests: Comparison | None) -> Outcome:
     """Combine the results. GitHub counts "neutral" and "skipped" as passing, so everything that
     is not a complete pass is a failure."""
@@ -82,6 +105,18 @@ def decide(report: VerdictReport, tests: Comparison | None) -> Outcome:
     lines = [f"{f.severity}: {plain(f.evidence)} (`{plain(f.file or 'unknown')}`)" for f in report.security_findings]
     lines += [f"{r.label}: {plain(x)}" for r in report.evidence_results if r.status != "pass" and r.analysed for x in r.findings[:10]]
     if tests:
+        memory = tests.replay
+        for g in memory.returned:
+            lines.append(f"A fixed bug is back: {plain(g.note or 'unnamed')} (`{plain(g.test)}` worked before this change)")
+        for g in memory.forgotten:
+            lines.append(f"Removed from the repository's memory: {plain(g.test)}")
+        for g in memory.stale:
+            lines.append(f"Outdated memory, not caused by this change: {plain(g.test)}")
+        if memory.checked:
+            lines.append(f"Memory: {memory.checked} remembered test(s) checked.")
+        if tests.learned:
+            lines.append(f"Proves a fix: {len(tests.learned)} test(s) fail without this change and pass with it. "
+                         "They will be remembered once it is merged into the default branch.")
         worse = tests.exit_code == 1
         blocked |= worse
         lines.append(f"Tests: {len(tests.before.passed)} passed before, {len(tests.after.passed)} pass now.")
@@ -137,7 +172,7 @@ async def _pull(token: str, name: str, job: db.Job) -> dict:
     return pr
 
 
-async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, updated_at: str, token: str) -> tuple[Outcome, str | None]:
+async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, title: str, updated_at: str, token: str) -> tuple[Outcome, str | None]:
     name = f"{reg.owner}/{reg.repo}"
     # The branch as it is now. The PR's own record of its base can be older.
     tip = (await branch_info(token, name, job.base_ref))["commit"]["sha"]
@@ -147,13 +182,22 @@ async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, updated_
         folder = Path(tmp, "repo.git")
         await asyncio.to_thread(fetch, name, [start, job.head_sha], token, folder)
         diff = await asyncio.to_thread(diff_commits, folder, start, job.head_sha)
-        listing = await asyncio.to_thread(git, folder, "ls-tree", "-r", "-z", "--name-only", job.head_sha)
+        listing = await asyncio.to_thread(git, folder, "ls-tree", "-r", "-z", job.head_sha)
+        blobs = {path: meta.split()[2] for meta, path in (e.split("\t", 1) for e in listing.split("\0") if e)}
+        remembered = await guards.listing(reg.id)
         report = await orchestrate(
             PRPayload(pr_number=job.pr_number, repo=name, diff=diff, head_sha=job.head_sha, timestamp=updated_at,
                       changed_files=[c.path for c in diffs.parse(diff)]),
-            RepoContext(registration_id=str(reg.id), owner=reg.owner, repo=reg.repo, paths=set(listing.split("\0")),
+            RepoContext(registration_id=str(reg.id), owner=reg.owner, repo=reg.repo, paths=set(blobs),
+                        fixes=[(g.pr_number, g.note or "", json.loads(g.areas_json or "[]")) for g in remembered],
                         rollback_strategy=reg.rollback_strategy or "branch"))
-        tests = await asyncio.to_thread(compare_commits, folder, start, job.head_sha, state_dir()) if run_tests_enabled() else None
+        tests = None
+        if run_tests_enabled():
+            known = await asyncio.to_thread(load_guards, name, remembered, blobs, job.head_sha, token, folder)
+            tests = await asyncio.to_thread(compare_commits, folder, start, job.head_sha, state_dir(), known, True)
+            areas = [c.path for c in diffs.parse(diff) if not is_test_path(c.path)]
+            await guards.propose(reg.id, job.pr_number, job.head_sha, title, areas,
+                                 {g.test: blobs[g.path] for g in tests.learned if g.path in blobs})
     gate = None
     if job.check_name == CHECK:
         gate = await gate_status(token, name, job.base_ref, job.check_name, config.app_id)
@@ -161,7 +205,10 @@ async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, updated_
     outcome = decide(report, tests)
     await db.save_analysis_record(reg.id, job.pr_number, job.head_sha, report, tests={
         "before": len(tests.before.passed), "after": len(tests.after.passed), "broken": tests.broken[:100], "dropped": tests.dropped[:100],
-        "flaky": sorted(tests.flaky)[:100], "not_analysed": tests.not_analysed, "verdict": tests.verdict} if tests else None,
+        "flaky": sorted(tests.flaky)[:100], "not_analysed": tests.not_analysed, "verdict": tests.verdict,
+        "remembered": tests.replay.checked, "learned": [g.test for g in tests.learned][:100],
+        **{kind: [{"id": int(g.key) if g.key.isdigit() else None, "test": g.test, "note": g.note} for g in getattr(tests.replay, kind)][:100]
+           for kind in ("returned", "unclear", "stale", "forgotten")}} if tests else None,
         decision={"success": "greenlight", "failure": "blocked" if outcome.title == "Blocked" else "inconclusive"}[outcome.conclusion])
     return outcome, gate
 
@@ -181,7 +228,7 @@ async def run_job(config: AppConfig, job: db.Job) -> None:
         if await jobs.count_today(reg.id, job.from_fork) > daily_limit():
             outcome = Outcome("failure", "Daily limit reached", ["All of today's runs are used" + (" for pull requests from forks." if job.from_fork else ".") + " Re-run this check tomorrow."])
         else:
-            outcome, gate = await analyse(config, reg, job, pr["updated_at"], token)
+            outcome, gate = await analyse(config, reg, job, str(pr["title"]), pr["updated_at"], token)
         await request(checks, "PATCH", f"{runs}/{job.check_run_id}", json=_check_body(outcome, gate, url))
         await jobs.finish(job.id, "done")
     except Outdated:
@@ -223,6 +270,7 @@ async def report_failure(config: AppConfig, reg: db.Registration, job: db.Job, r
 async def sweep(config: AppConfig) -> None:
     """Queue every open pull request that has no answer: those opened before the App was installed,
     and any whose event was lost while this server was down."""
+    waiting = await guards.pending_prs()
     for reg in await db.list_active_app_repos():
         try:
             token = await repo_token(config, reg.installation_id, reg.github_repo_id, READ)
@@ -242,6 +290,10 @@ async def sweep(config: AppConfig) -> None:
                                             state=pr["state"], head_sha=sha, author=(pr.get("user") or {}).get("login"))
                 if len(prs) < 100:
                     break
+            for number in waiting.get(reg.id, ()):  # the event that closed it may have been lost
+                pr = (await request(token, "GET", f"/repos/{reg.owner}/{reg.repo}/pulls/{number}")).json()
+                if pr["state"] != "open":
+                    await guards.close_pr(reg.id, pr)
         except Exception as e:  # one repository must not stop the others
             logger.warning("Sweep of %s/%s failed: %s", reg.owner, reg.repo, e)
 

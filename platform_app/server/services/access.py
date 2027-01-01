@@ -14,7 +14,7 @@ from platform_app.server.services.auth_service import decrypt_token
 from platform_app.server.services.github_app import GitHubError, request
 
 CACHE_SECONDS = 120  # how long removed access can still work here
-_cache: dict[int, tuple[float, set[int]]] = {}
+_cache: dict[int, tuple[float, dict[int, bool]]] = {}  # user -> GitHub repository id -> is admin
 
 
 async def _pages(token: str, path: str, key: str) -> list[dict]:
@@ -27,9 +27,9 @@ async def _pages(token: str, path: str, key: str) -> list[dict]:
     return items
 
 
-async def visible_repo_ids(github_id: int) -> set[int]:
-    """GitHub ids of repositories where the App is installed and this user can write."""
-    until, ids = _cache.get(github_id, (0.0, set()))
+async def visible_repo_ids(github_id: int) -> dict[int, bool]:
+    """Repositories where the App is installed and this user can write: GitHub id -> is an admin."""
+    until, ids = _cache.get(github_id, (0.0, {}))
     if time.time() < until:
         return ids
     user = await db.get_user_by_github_id(github_id)
@@ -37,7 +37,7 @@ async def visible_repo_ids(github_id: int) -> set[int]:
         raise HTTPException(status_code=401, detail="Please sign in again.")
     token = decrypt_token(user.encrypted_token)
     try:
-        ids = set()
+        ids = {}
         for installation in await _pages(token, "/user/installations", "installations"):
             try:
                 repos = await _pages(token, f"/user/installations/{installation['id']}/repositories", "repositories")
@@ -45,7 +45,7 @@ async def visible_repo_ids(github_id: int) -> set[int]:
                 if e.status in (403, 404):  # suspended, or this organization needs a fresh sign-in: show none of its
                     continue
                 raise
-            ids |= {r["id"] for r in repos if r.get("permissions", {}).get("push") is True}
+            ids |= {r["id"]: r["permissions"].get("admin") is True for r in repos if r.get("permissions", {}).get("push") is True}
     except (GitHubError, KeyError, TypeError, ValueError) as e:
         raise HTTPException(status_code=401, detail="GitHub did not confirm your access. Please sign in again.") from e
     if len(_cache) > 10_000:
@@ -54,11 +54,13 @@ async def visible_repo_ids(github_id: int) -> set[int]:
     return ids
 
 
-async def repo_for(github_id: int, reg_id: int) -> db.Registration:
+async def repo_for(github_id: int, reg_id: int, admin: bool = False) -> db.Registration:
     """The repository, or 404. The answer is the same whether it is missing or not yours."""
     reg = await db.get_registration_by_id(reg_id)
     if not reg or not reg.is_active or not reg.github_repo_id or reg.github_repo_id not in await visible_repo_ids(github_id):
         raise HTTPException(status_code=404, detail="Repository not found")
+    if admin and not (await visible_repo_ids(github_id))[reg.github_repo_id]:
+        raise HTTPException(status_code=403, detail="Only an admin of the repository can do this.")
     return reg
 
 

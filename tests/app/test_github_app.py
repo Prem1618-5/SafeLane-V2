@@ -20,8 +20,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from platform_app import setup_github_app as setup
 from platform_app.server import worker
-from platform_app.server.services import access, auth_service, db, github_app, jobs, migrations
+from platform_app.server.services import access, auth_service, db, github_app, guards, jobs, migrations
 from safelane.core import project
+from safelane.core.memory import Replay
 
 APP_ID, SECRET = 77, "a-webhook-secret-of-good-length"
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -233,6 +234,102 @@ async def test_tests_switched_on_without_a_sandbox_is_not_a_pass(hub, monkeypatc
     assert (check["conclusion"], check["output"]["title"]) == ("failure", "Could not analyse")
 
 
+# ── Memory ──
+
+BUG, FIX = "def half(n):\n    return n // 2\n", "def half(n):\n    return n / 2\n"
+PROOF = "from half import half\n\ndef test_odd():\n    assert half(3) == 1.5\n"
+
+
+@pytest.fixture
+async def learning(hub, monkeypatch, sandbox_site):
+    """main holds a bug. Repository tests are on."""
+    monkeypatch.setenv("RUN_REPO_TESTS", "true")
+    monkeypatch.setattr(project, "install", lambda *a: (sandbox_site, []))
+    hub.git("checkout", "-q", "main")
+    hub.commit(half_py=BUG)
+    hub.git("checkout", "-qB", "work")
+    return hub
+
+
+async def merge(hub, merged=True, event=True):
+    """Close the pull request, and start the next one from the new main."""
+    if merged:
+        hub.git("checkout", "-q", "main")
+        hub.git("merge", "-q", "--squash", "work")
+        hub.git("commit", "-qm", "squashed")
+    hub.pr |= {"state": "closed", "merged": merged}
+    if event:
+        await send("pull_request", pr_event(hub, "closed"))
+    closed = json.loads(json.dumps(hub.pr))
+    hub.git("branch", f"kept-{hub.pr['head']['sha']}", "work")  # GitHub keeps a pull request's commits
+    hub.git("checkout", "-qB", "work", "main")
+    hub.pr |= {"state": "open", "merged": False, "number": hub.pr["number"]}
+    return closed
+
+
+@needs_gvisor
+async def test_a_fixed_bug_cannot_come_back(learning):
+    hub = learning
+    hub.pr["title"] = "Fix half of odd numbers"
+    check = await run_pr(hub, half_py=FIX, tests__test_half_py=PROOF)
+    assert check["conclusion"] == "success" and "1 test(s) fail without this change and pass with it" in check["output"]["summary"]
+    assert await guards.listing(1) == []  # not before it is merged
+    await merge(hub)
+    [guard] = await guards.listing(1)
+    assert (guard.test, guard.note) == ("tests/test_half.py::test_odd", "Fix half of odd numbers")
+
+    # A later change brings the bug back and bends the test to match.
+    hub.pr["title"] = "Speed up half"
+    check = await run_pr(hub, half_py=BUG, tests__test_half_py=PROOF.replace("1.5", "1"))
+    assert check["output"]["title"] == "Blocked"
+    assert "will be remembered" not in check["output"]["summary"]
+    assert "A fixed bug is back: Fix half of odd numbers" in check["output"]["summary"]
+    assert "where PR #5 fixed: Fix half of odd numbers" in check["output"]["summary"]
+    assert json.loads((await db.get_analysis_by_pr(1, 5)).tests_json)["returned"][0]["id"] == guard.id
+
+    # An admin accepts and it is merged: the old expectation no longer applies.
+    await send("check_run", button(hub))
+    await merge(hub)
+    assert await guards.listing(1) == [] and (await guards.listing(1, "retired"))[0].retired_by == "boss"
+
+
+@needs_gvisor
+@pytest.mark.parametrize("merged,base,event,kept", [(True, "main", True, 1), (True, "main", False, 1), (False, "main", True, 0), (True, "side", True, 0)])
+async def test_only_merges_into_the_default_branch_teach(learning, merged, base, event, kept):
+    hub = learning
+    hub.git("branch", "-f", "side", "main")
+    hub.pr["base"]["ref"] = base
+    await run_pr(hub, half_py=FIX, tests__test_half_py=PROOF)
+    closed = await merge(hub, merged, event)
+    if not event:  # the event was lost; the sweep notices
+        hub.pr = closed
+        await worker.sweep(github_app.load_config())
+    assert len(await guards.listing(1)) == kept and await guards.listing(1, "pending") == []
+
+
+@needs_gvisor
+async def test_a_commit_pushed_after_the_analysis_teaches_nothing(learning):
+    await run_pr(learning, half_py=FIX, tests__test_half_py=PROOF)
+    learning.commit(half_py=FIX + "\n")
+    await merge(learning)
+    assert await guards.listing(1) == [] == await guards.listing(1, "pending")
+
+
+async def test_only_admins_retire_and_only_in_their_own_repository(hub):
+    reg, other = await db.upsert_app_repo(1, 100, "acme", "app"), await db.upsert_app_repo(1, 200, "acme", "other")
+    for r in (reg, other):
+        await guards.propose(r.id, 5, "c" * 40, "n", [], {"tests/a.py::t": "b" * 40})
+        await guards.settle(r.id, 5, "c" * 40, True)
+    for github_id, name, permissions in ((1, "boss", {"push": True, "admin": True}), (2, "dev", {"push": True}), (3, "reader", {"pull": True})):
+        await db.upsert_user(github_id, name, auth_service.encrypt_token(name))
+        hub.user_repos[name] = [{"id": 100, "permissions": permissions}]
+    assert [(await dashboard("/repos/1/memory", i)).status_code for i in (1, 2, 3)] == [200, 200, 404]
+    retire = [(await dashboard(path, i, "POST")).status_code for path, i in (
+        ("/repos/1/memory/1/retire", 2), ("/repos/1/memory/1/retire", 3), ("/repos/1/memory/2/retire", 1), ("/repos/2/memory/2/retire", 1))]
+    assert retire == [403, 404, 404, 404] and len(await guards.listing(1)) == len(await guards.listing(2)) == 1
+    assert (await dashboard("/repos/1/memory/1/retire", 1, "POST")).status_code == 200 and await guards.listing(1) == []
+
+
 # ── Webhook ──
 
 async def test_unsigned_or_wrongly_signed_events_are_refused(hub):
@@ -385,7 +482,8 @@ async def test_web_server_does_not_start_a_second_worker_unasked(hub, monkeypatc
 def test_only_a_clear_pass_passes(decision, code, passes):
     report = SimpleNamespace(decision=decision, not_analysed=[], security_findings=[], evidence_results=[])
     run = SimpleNamespace(passed={"a"})
-    tests = None if code is None else SimpleNamespace(exit_code=code, before=run, after=run, not_analysed=[], broken=[], dropped=[])
+    tests = None if code is None else SimpleNamespace(exit_code=code, before=run, after=run, not_analysed=[], broken=[], dropped=[],
+                                                         replay=Replay(), learned=[])
     assert (worker.decide(report, tests).conclusion == "success") is passes
 
 
@@ -491,11 +589,11 @@ async def test_rerun_buttons(blocked):
 
 # ── Who can see what ──
 
-async def dashboard(path, github_id):
+async def dashboard(path, github_id, method="GET"):
     from platform_app.server.app import app
     headers = {"Authorization": "Bearer " + auth_service.create_jwt({"github_username": "u", "github_id": github_id})}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
-        return await client.get(f"/api/dashboard{path}", headers=headers)
+        return await client.request(method, f"/api/dashboard{path}", headers=headers)
 
 
 async def test_findings_are_shown_only_to_people_who_can_write_to_the_repository(blocked):

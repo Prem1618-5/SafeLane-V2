@@ -31,5 +31,16 @@ export const api = {
     const res = await fetchWithCredentials(`/api/dashboard/repos/${id}/prs/${prNumber}`);
     if (!res.ok) throw new Error('Failed to fetch PR details');
     return res.json();
+  },
+
+  getMemory: async (id) => {
+    const res = await fetchWithCredentials(`/api/dashboard/repos/${id}/memory`);
+    if (!res.ok) throw new Error('Failed to fetch memory');
+    return res.json();
+  },
+
+  retireMemory: async (id, guardId) => {
+    const res = await fetchWithCredentials(`/api/dashboard/repos/${id}/memory/${guardId}/retire`, { method: 'POST' });
+    if (!res.ok) throw new Error(res.status === 403 ? 'Only an admin of the repository can do this.' : 'Could not retire this entry.');
   }
 };

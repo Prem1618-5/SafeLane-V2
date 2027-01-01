@@ -19,6 +19,7 @@ cd your-project
 safelane check            # check everything since you left the main branch
 safelane check --ai       # also ask your model where to look more closely
 safelane test             # run the tests before and after your change, in a sandbox
+safelane learn            # remember the tests that prove your fix
 safelane install-hook     # check every `git push`, whoever or whatever runs it
 safelane doctor           # show what works on this machine
 ```
@@ -47,6 +48,17 @@ PyPI, and runs the project's own tests twice inside the sandbox: on the version 
 Limits: Python only. There is no network or database inside, so tests that need one fail both before and after. The
 results are printed by the tested code, so this catches mistakes and shortcuts, not deliberate forgery. Passing tests
 do not mean the change is secure.
+
+## Fixed bugs stay fixed
+
+When a change fixes a bug and adds a test for it, `safelane learn` checks that the test really **fails on the old code and
+passes on the new**. If so, it remembers that exact version of the test in a `.safelane` folder. Commit it with the fix.
+
+From then on, `safelane test` replays the remembered version on every change. Editing, weakening or deleting the test
+does not help a change that brings the bug back. A change also cannot edit the memory it is judged by.
+
+If an intended change no longer fits an old test, a person first removes that entry from `.safelane/guards.json` in a
+change of its own (checked with `--accept-dropped`), and then makes the real change. Doing both at once stays blocked. The GitHub App does all of this by itself when a fix is merged.
 
 ## Choose your model
 
@@ -93,7 +105,8 @@ sudo apt-get update && sudo apt-get install -y runsc
 | `safelane check`, git hook, model choice, budgets, audit log | Works |
 | `safelane test` and the sandbox | Works for Python |
 | GitHub App, blocking check, dashboard | Built and tested against a simulated GitHub; not yet against the real one |
-| Proving a bug, fixing it, verifying the fix | Not built yet |
+| `safelane learn` and regression memory | Works, for bugs that have a test |
+| Attack tests that prove a bug, automatic fixes | Not built; see [the plan](Docs/V3.md) |
 | Evals against Semgrep and a plain agent | Not built yet |
 
 ## GitHub App: a check that can block a merge
@@ -125,6 +138,9 @@ their name is recorded. Set `REQUIRE_SECOND_PERSON=true` so nobody who pushed, o
 
 **To also run each repository's tests**, set `RUN_REPO_TESTS=true` and `WORKER_IN_WEB=false`, and start a worker on a Linux machine with gVisor:
 `python -m platform_app.run_worker`. It reads the same `.env` and must reach the same database.
+
+With repository tests on, the App also **remembers fixed bugs**: the tests that prove a merged fix are replayed on every
+later pull request. The dashboard lists them, and an admin can retire one.
 
 Pull requests into other branches get a check named `SafeLane (branch)`. Merge queues are not supported yet.
 

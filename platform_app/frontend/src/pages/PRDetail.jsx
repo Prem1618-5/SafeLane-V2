@@ -85,12 +85,15 @@ export default function PRDetail() {
   const analysisTitle = data.pr_number === 0
     ? `Commit ${data.head_sha?.substring(0, 7) || ''}`
     : `Pull Request #${data.pr_number}`;
+  const returned = data.tests?.returned || [];
   const lostTests = (data.tests?.broken?.length || 0) + (data.tests?.dropped?.length || 0);
   const verdictSummary = isGreenlight
     ? 'SafeLane found no blocking evidence in this analysis.'
     : isInconclusive ? 'Part of this change could not be analysed. See the risk brief for what is missing.'
     : criticalCount > 0
       ? `${criticalCount} critical finding${criticalCount === 1 ? '' : 's'} require remediation before this change can proceed.`
+      : returned.length > 0
+        ? `A bug this repository already fixed is back: ${returned[0].note || returned[0].test}.`
       : lostTests > 0
         ? `${lostTests} test${lostTests === 1 ? '' : 's'} that used to pass ${lostTests === 1 ? 'is' : 'are'} now broken, skipped or gone.`
         : 'The combined warnings are too many for this change to pass.';
@@ -200,8 +203,12 @@ export default function PRDetail() {
           <h2 id="tests-heading" className="text-lg font-bold text-slate-800">Repository tests</h2>
           <p className="mt-1 text-sm text-slate-600">
             {data.tests.before} passed before this change, {data.tests.after} pass now. They ran in the sandbox.
+            {data.tests.remembered > 0 && ` ${data.tests.remembered} remembered ${data.tests.remembered === 1 ? 'test was' : 'tests were'} checked too.`}
           </p>
-          {[['Broken', data.tests.broken], ['Gone or skipped', data.tests.dropped], ['Flaky, not counted', data.tests.flaky], ['Not analysed', data.tests.not_analysed]]
+          {[['Fixed bugs that are back', returned.map((g) => `${g.test} (fixed in: ${g.note})`)],
+            ['Will be remembered once merged', data.tests.learned],
+            ['Outdated memory, not caused by this change', (data.tests.stale || []).map((g) => g.test)],
+            ['Broken', data.tests.broken], ['Gone or skipped', data.tests.dropped], ['Flaky, not counted', data.tests.flaky], ['Not analysed', data.tests.not_analysed]]
             .filter(([, names]) => names?.length > 0)
             .map(([label, names]) => (
               <div key={label} className="mt-4">

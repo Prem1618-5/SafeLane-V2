@@ -142,6 +142,25 @@ class Job(Base):
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+# ── Guard (a remembered test that proved a fix) ──
+
+class GuardRecord(Base):
+    """Where to find the test, not the test itself: SafeLane keeps no copy of a repository's code."""
+    __tablename__ = "guards"
+    __table_args__ = (UniqueConstraint('repo_id', 'test', 'commit', name='uq_guard'),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    repo_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    test: Mapped[str] = mapped_column(String, nullable=False)
+    commit: Mapped[str] = mapped_column(String, nullable=False)
+    blob: Mapped[str] = mapped_column(String, nullable=False)  # git's id of the test file's content
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    note: Mapped[str] = mapped_column(String, nullable=True)
+    areas_json: Mapped[str] = mapped_column(Text, nullable=True)  # the files that fix changed
+    status: Mapped[str] = mapped_column(String, nullable=False, default="pending")  # pending | active | retired
+    retired_by: Mapped[str] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 # ── Activity Event ──
 
 class ActivityEvent(Base):

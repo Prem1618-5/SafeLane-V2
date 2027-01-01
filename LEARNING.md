@@ -111,3 +111,20 @@ A pass compares the change with the main branch **at that moment**. If a securit
 pull request can look clean and still undo it.
 - **Fix:** require branches to be up to date before merging, so every change is checked against the newest code.
 - **Q:** Can your tool enforce that? **A:** No, it is a GitHub setting. SafeLane detects that it is off and says so.
+
+## 20. Proving a fix with the repo's own test
+A test that passes proves little: it may pass without the fix too. So SafeLane runs the new test on the **old** code as well.
+Failing there and passing with the fix is the proof.
+- **In the code:** `learn` in `safelane/core/memory.py`.
+- **Q:** Why run it twice? **A:** A flaky test can look like proof once. Two matching results on each side make that unlikely, not impossible.
+
+## 21. Replay the old test, not the new one
+If an agent brings a bug back, it can also change the test to match. SafeLane keeps the version that proved the fix and
+runs that one.
+- **In the code:** `replay` in `safelane/core/memory.py`.
+- **Q:** What if the behaviour changed on purpose? **A:** The change is blocked until an admin accepts it. After the merge, the old entry is retired.
+- **Q:** What if the bug is already back on main? **A:** The remembered test fails before and after the change, so it is reported but this change is not blamed.
+
+## 22. Resource leaks
+Every sandbox run left one mounted file behind. Nothing failed, so no test noticed, until I saw 1,269 leftover folders.
+- **Q:** How do you catch this? **A:** Test what is left afterwards, not only the result.

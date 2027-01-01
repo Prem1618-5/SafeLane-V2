@@ -4,6 +4,7 @@ import { api } from '../api';
 import { ChevronRight, RefreshCw, GitPullRequest, Activity } from 'lucide-react';
 import { GateLabel } from './Repos';
 import ScoreGauge from '../components/ScoreGauge';
+import Memory from '../components/Memory';
 import SafetyBadge from '../components/SafetyBadge';
 import { motion } from 'framer-motion';
 
@@ -155,8 +156,8 @@ export default function RepoDashboard() {
                         </Link>
                       </td>
                       <td className="p-4">
-                        <span className={`font-mono font-bold ${analysis.confidence_score >= 80 ? 'text-emerald-600' : analysis.confidence_score >= 50 ? 'text-amber-600' : 'text-red-600'}`}>
-                          {analysis.confidence_score}
+                        <span className={`font-mono font-bold ${analysis.decision !== 'greenlight' ? 'text-slate-400' : analysis.confidence_score >= 80 ? 'text-emerald-600' : analysis.confidence_score >= 50 ? 'text-amber-600' : 'text-red-600'}`}>
+                          {analysis.decision === 'greenlight' ? analysis.confidence_score : '–'}
                         </span>
                       </td>
                       <td className="p-4">
@@ -173,6 +174,8 @@ export default function RepoDashboard() {
           </div>
         )}
       </motion.div>
+
+      <Memory repoId={id} />
     </motion.div>
   );
 }

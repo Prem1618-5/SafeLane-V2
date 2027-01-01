@@ -28,7 +28,7 @@ def setup_env(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_repositories(monkeypatch):
     for module in ("services.access", "routers.dashboard"):
-        monkeypatch.setattr(f"platform_app.server.{module}.visible_repo_ids", AsyncMock(return_value={22222}))
+        monkeypatch.setattr(f"platform_app.server.{module}.visible_repo_ids", AsyncMock(return_value={22222: False}))
 
 
 @pytest.fixture

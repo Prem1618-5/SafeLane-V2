@@ -4,8 +4,9 @@ from fastapi import APIRouter, HTTPException, Depends
 from typing import Annotated
 from platform_app.server.routers.auth import get_current_user
 from platform_app.server.services.db import (
-    get_analysis_by_pr, get_analysis_records, get_pr_records, list_app_repos,
+    get_analysis_by_pr, get_analysis_records, get_pr_records, list_app_repos, save_activity_event,
 )
+from platform_app.server.services import guards
 from platform_app.server.services.access import repo_for, visible_repo_ids
 from platform_app.server.services.github_app import GitHubError, load_config
 from safelane.contracts import MODULE_WEIGHTS
@@ -28,7 +29,7 @@ async def github_app(current_user: Annotated[dict, Depends(get_current_user)]):
 @router.get("/repos")
 async def dashboard_repos(current_user: Annotated[dict, Depends(get_current_user)]):
     """List all connected repositories with safety scores and sync status."""
-    regs = await list_app_repos(await visible_repo_ids(current_user["github_id"]))
+    regs = await list_app_repos(set(await visible_repo_ids(current_user["github_id"])))
 
     repos = []
     for reg in regs:
@@ -173,6 +174,25 @@ async def dashboard_pr_detail(
         "accepted_by": analysis.accepted_by,
         "created_at": analysis.created_at.isoformat() if analysis.created_at else None,
     }
+
+
+@router.get("/repos/{reg_id}/memory")
+async def memory(reg_id: int, current_user: Annotated[dict, Depends(get_current_user)]):
+    """The remembered tests that are replayed on every change."""
+    reg = await repo_for(current_user["github_id"], reg_id)
+    return [{"id": g.id, "test": g.test, "note": g.note, "pr_number": g.pr_number, "commit": g.commit,
+             "created_at": g.created_at.isoformat()} for g in await guards.listing(reg.id)]
+
+
+@router.post("/repos/{reg_id}/memory/{guard_id}/retire")
+async def retire(reg_id: int, guard_id: int, current_user: Annotated[dict, Depends(get_current_user)]):
+    """Stop replaying one remembered test. Admins only, and recorded."""
+    reg = await repo_for(current_user["github_id"], reg_id, admin=True)
+    who = current_user["github_username"]
+    await save_activity_event(reg.id, "guards_retired", {"by": who, "guards": [guard_id]})
+    if not await guards.retire(reg.id, [guard_id], who):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"status": "retired"}
 
 
 def _compute_trend(analyses: list) -> list[dict]:

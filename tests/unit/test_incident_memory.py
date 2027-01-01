@@ -27,11 +27,13 @@ def demo_incidents(monkeypatch):
     monkeypatch.setenv("INCIDENT_MEMORY_MOCK", "true")
 
 @pytest.mark.unit
-async def test_no_history_says_so(base_request, monkeypatch):
+async def test_points_at_earlier_fixes_in_the_same_files(base_request, monkeypatch):
     monkeypatch.delenv("INCIDENT_MEMORY_MOCK")
-    result = await incident_memory.run(base_request)
-    assert result.status == "pass"
-    assert "No incident history" in result.findings[0]
+    assert (await incident_memory.run(base_request)).status == "pass"
+    fixes = [(n, f"Fix {n}", ["src/payment/processor.py"]) for n in range(1, 8)] + [(9, "Other", ["x.py"])]
+    result = await incident_memory.run(base_request, RepoContext(fixes=fixes))
+    assert result.status == "warning"  # history alone never blocks
+    assert len(result.findings) == 5 and "PR #7 fixed: Fix 7" in result.findings[0]
 
 @pytest.mark.unit
 async def test_with_mock_incidents_critical(base_request, repo_context_mock):

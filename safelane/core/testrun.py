@@ -276,7 +276,7 @@ def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team
         if guards or own:
             result.replay = memory.replay(runner, [*own, *(guards or [])], old, new, old_setup, after, new_setup)
             result.replay.forgotten = [g for g in own if g.key not in kept]
-        if learn and not after.problem:
+        if learn and result.exit_code == 0:  # a change that is not clean has nothing to teach
             result.learned = memory.learn(runner, old, new, old_setup, after, new_setup)
         if withheld:
             after.notes.append(f"likely secrets kept out of the sandbox: {', '.join(withheld[:5])}")

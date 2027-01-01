@@ -129,6 +129,7 @@ class RepoContext(BaseModel):
     owner: str = ""
     repo: str = ""
     paths: set[str] | None = None  # every file in the commit being analysed
+    fixes: list[tuple[int, str, list[str]]] = Field(default_factory=list)  # (PR, title, files) of remembered fixes
     rollback_strategy: Literal["branch", "direct"] = "branch"
     custom_holiday_dates: list[str] | None = None
     deploy_window_start_utc: int | None = None

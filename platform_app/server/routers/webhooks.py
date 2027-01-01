@@ -14,7 +14,7 @@ import os
 
 from fastapi import APIRouter, HTTPException, Request
 
-from platform_app.server.services import db, jobs
+from platform_app.server.services import db, guards, jobs
 from platform_app.server.services.github_app import CHECKS, READ, AppConfig, GitHubError, load_config, repo_token, request as github
 
 logger = logging.getLogger("safelane.webhooks")
@@ -76,6 +76,9 @@ async def _pull_request(config: AppConfig, data: dict, delivery: str) -> str:
     reg = await _repo(data)
     await db.save_pr_record(registration_id=reg.id, pr_number=pr["number"], title=str(pr["title"])[:500], state=pr["state"],
                             head_sha=pr["head"]["sha"], author=pr["user"]["login"])
+    if action == "closed":
+        await guards.close_pr(reg.id, pr)
+        return "ok"
     # "edited" matters only when the PR was pointed at another branch: that changes what it merges.
     retargeted = action == "edited" and "base" in (data.get("changes") or {})
     if action not in ("opened", "synchronize", "reopened") and not retargeted:

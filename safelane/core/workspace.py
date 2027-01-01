@@ -28,16 +28,20 @@ def _git_env() -> dict[str, str]:
     return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
-def git(repo: Path, *args: str) -> str:
+def git_bytes(repo: Path, *args: str) -> bytes:
     """Run git without letting the repository's own config run programs."""
     done = subprocess.run(
         ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
         capture_output=True, env=_git_env())
     if done.returncode:
         raise RuntimeError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    return done.stdout
+
+
+def git(repo: Path, *args: str) -> str:
     # Not text=True: that turns a lone carriage return into a newline, and the text after it
     # would look like an unchanged line to the diff parser while Python still runs it.
-    return done.stdout.decode("utf-8", "replace")
+    return git_bytes(repo, *args).decode("utf-8", "replace")
 
 
 def is_secret(name: str) -> bool:

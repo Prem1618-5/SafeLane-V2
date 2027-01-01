@@ -28,18 +28,24 @@ def _match_incident_to_files(changed_files: list[str], mock_incidents: list) -> 
 
 
 async def run(request: AnalysisRequest, repo_context: RepoContext | None = None) -> EvidenceResult:
-    """Match changed files against this repository's incident history.
+    """Say when a change touches code where this repository already fixed a bug.
 
-    v2's Qdrant and Azure Search paths were removed: both failed silently. The store will be
-    the repository's own proven bugs; until then only the demo data set exists.
+    This is a hint for the reviewer. Whether such a bug is back is decided by replaying the tests
+    that proved the fixes (safelane/core/memory.py), not here.
     """
     if os.environ.get("INCIDENT_MEMORY_MOCK") != "true":
+        changed = set(request.changed_files)
+        touched = {}
+        for number, title, files in repo_context.fixes if repo_context else []:
+            shared = sorted(changed.intersection(files))
+            if shared:
+                touched[number] = f"Changes {shared[0]}, where PR #{number} fixed: {title}"
         return EvidenceResult(
             module="incident_memory",
-            status="pass",
-            risk_score_modifier=0,
-            findings=["No incident history recorded for this repository yet."],
-            recommended_action="",
+            status="warning" if touched else "pass",
+            risk_score_modifier=10 if touched else 0,
+            findings=[touched[n] for n in sorted(touched, reverse=True)[:5]] or ["No remembered fix in the files this changes."],
+            recommended_action="Check that the earlier fixes still hold." if touched else "",
         )
     incidents = _match_incident_to_files(request.changed_files, get_mock_incidents())
 
