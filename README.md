@@ -7,6 +7,12 @@ on your laptop or in a cloud session.
 > **Status: in development.** See [what works today](#what-works-today). SafeLane never calls
 > code "safe". It tells you what it checked, what it found, and what it could not check.
 
+## See it work in a minute
+
+Install SafeLane and gVisor as shown below, then run `safelane demo`. It takes a real bug that SafeLane v2 shipped,
+proves it, fixes it, remembers it, and catches it when a later change brings it back and edits the test to hide it.
+No account or API key is needed.
+
 ## Quick start
 
 You need Python 3.12+ and git.
@@ -21,6 +27,7 @@ safelane check --ai       # also ask your model where to look more closely
 safelane test             # run the tests before and after your change, in a sandbox
 safelane learn            # remember the tests that prove your fix
 safelane install-hook     # check every `git push`, whoever or whatever runs it
+safelane demo             # watch a real bug being proven, fixed and caught again
 safelane doctor           # show what works on this machine
 ```
 
@@ -98,6 +105,14 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gviso
 sudo apt-get update && sudo apt-get install -y runsc
 ```
 
+Ubuntu 23.10 and later stop ordinary users from creating sandboxes. If `safelane doctor` reports the sandbox as missing
+there, allow it for gVisor only:
+
+```bash
+printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile runsc /usr/bin/runsc flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/runsc
+sudo systemctl reload apparmor
+```
+
 ## What works today
 
 | Part | State |
@@ -147,8 +162,10 @@ Pull requests into other branches get a check named `SafeLane (branch)`. Merge q
 ## Development
 
 ```bash
-pip install -r requirements.txt pytest-xdist && python -m pytest -n 4
+scripts/ci.sh        # everything CI checks: tests, sandbox, dashboard build and the demo
 ```
+
+There is one CI workflow. It runs on pull requests into `main`, not on every push, to save GitHub minutes.
 
 Plan and decisions: [Docs/V3.md](Docs/V3.md). Concepts and interview questions: [LEARNING.md](LEARNING.md).
 Other files in `Docs/` describe v2.

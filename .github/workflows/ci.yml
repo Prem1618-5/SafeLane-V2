@@ -1,0 +1,29 @@
+# The only workflow. It runs once per pull request into main, not on every push, and a newer push
+# cancels the run before it. Changes to documentation alone do not start it.
+#
+# If you make this check required on GitHub, remove paths-ignore first: a required check that
+# never starts would hold documentation pull requests forever.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md", "Docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: scripts/ci.sh

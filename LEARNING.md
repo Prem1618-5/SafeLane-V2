@@ -128,3 +128,18 @@ runs that one.
 ## 22. Resource leaks
 Every sandbox run left one mounted file behind. Nothing failed, so no test noticed, until I saw 1,269 leftover folders.
 - **Q:** How do you catch this? **A:** Test what is left afterwards, not only the result.
+
+## 23. Writing through a planted link
+`safelane learn` writes a file whose name an attacker can predict. A branch could hold a link with that name pointing at a
+git hook, and the tool would then overwrite the hook. The fix is to replace the link instead of following it.
+- **In the code:** `place` in `safelane/core/memory.py`.
+- **Q:** What is this called? **A:** A symlink attack. Any tool that writes into a folder someone else prepared must expect it.
+
+## 24. A demo that can fail
+`safelane demo` really runs each step and stops if the result differs from the story. Two tests change the story on purpose
+to check that it does. CI runs the demo too, so it cannot quietly go out of date.
+
+## 25. Cheap CI
+One job, only on pull requests into main, cancelled when a newer push arrives. The whole check is a script, so the same
+thing runs on a laptop.
+- **Q:** Why pin the action to a long commit id? **A:** A tag can be moved to new code. A commit id cannot.
