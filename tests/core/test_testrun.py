@@ -131,6 +131,22 @@ def test_a_model_cannot_smuggle_options_through_a_suggestion(answer):
         Setup.model_validate(answer)
 
 
+@needs_gvisor
+def test_model_can_fill_gaps_one_after_another(repo, offline, tmp_path):
+    from safelane.ai.team import Team
+    source = (repo / "calc.py").read_text()
+    (repo / "calc.py").write_text("import os\nA, B = os.environ['APP_A'], os.environ['APP_B']\n" + source)
+
+    class Steps(Model):
+        def ask(self, *a):
+            self.answer = {"env": {"APP_A": "1"} if not self.prompts else {"APP_B": "1"}}
+            return super().ask(*a)
+
+    result = compare(repo, tmp_path, team=Team(Steps({})))
+    assert (result.exit_code, len(result.after.passed)) == (0, 2)
+    assert "APP_A" in result.after.notes[-1] and "APP_B" in result.after.notes[-1]
+
+
 def test_model_suggestion_sees_files_but_not_links(repo, tmp_path):
     from safelane.ai.team import Team
     (tmp_path / "private").write_text("PRIVATE")

@@ -63,3 +63,21 @@ Login starts and ends with a random "state". It must belong to the same browser,
 Ask only for the access you need. OAuth's `repo` scope means full read and write to all private code, so v3 asks for
 public repositories only until the GitHub App is ready.
 - **Q:** Why a GitHub App? **A:** Access per repository, fine-grained permissions, short-lived tokens, and it can create check runs.
+
+## 12. Running a stranger's project safely
+Installing a package from source runs its setup code. So SafeLane only **reads** the project's files, installs ready-made
+wheels (they are unpacked, not run), and starts the code only inside the sandbox.
+- **In the code:** `safelane/core/project.py`, `safelane/core/testrun.py`.
+- **Q:** Why ignore the repo's own package index? **A:** Otherwise a pull request could choose where your code comes from. This is a supply-chain attack.
+- **Q:** What if a dependency cannot be installed? **A:** Only that one is left out, and the output names it.
+
+## 13. Compare with a baseline
+"All tests pass" can be reached by deleting the failing test. Comparing each test before and after shows what broke and
+what disappeared.
+- **Q:** What about tests that were already failing? **A:** They are not blamed on the change.
+- **Q:** And flaky tests? **A:** A new failure is run once more. If it passes, it is listed as flaky.
+
+## 14. Measure on data you did not tune on
+I fixed problems while looking at 20 projects, so a good score there proves little. The honest number comes from 20 other
+projects I had never looked at.
+- **Q:** What is this called? **A:** A held-out test set. Tuning on your test data is overfitting.

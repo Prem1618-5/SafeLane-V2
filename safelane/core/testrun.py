@@ -34,8 +34,8 @@ RESERVED_ENV = re.compile(r"(?:PATH|HOME|PYTHON.*|LD_.*|PYTEST.*)")
 
 class Setup(Answer):
     """A model's suggestion for starting a project. It can only name packages and set variables."""
-    packages: list[str] = Field(default=[], max_length=10, description="PyPI package names that are missing")
-    env: dict[str, str] = Field(default={}, max_length=15, description="environment variables with harmless dummy values")
+    packages: list[str] = Field(default=[], max_length=30, description="PyPI package names that are missing")
+    env: dict[str, str] = Field(default={}, max_length=40, description="environment variables with harmless dummy values")
 
     @field_validator("packages")
     @classmethod
@@ -170,9 +170,14 @@ class Runner:
         """Ask the model what the project is missing. Its answer is checked before use."""
         if not self.team:
             return None
-        files = [Section(name, (source / name).read_bytes()[:20_000].decode("utf-8", "replace"), priority=1)
-                 for name in ("pyproject.toml", "setup.cfg", "tox.ini", "tests/conftest.py", "conftest.py", "README.md", ".env.example")
-                 if (source / name).is_file() and not (source / name).is_symlink()]
+        # The project's own files named in the traceback usually show what is missing.
+        named = list(dict.fromkeys(re.findall(r"^(?:/work/)?([\w./-]+\.py):\d+: ", failed.output, re.M)))[-4:]
+        files, root_dir = [], source.resolve()
+        for name in (*named, "pyproject.toml", "setup.cfg", "tox.ini", "tests/conftest.py", "conftest.py", "README.md", ".env.example"):
+            path = source / name
+            if not path.is_symlink() and path.resolve().is_relative_to(root_dir) and path.is_file():
+                with open(path, "rb") as f:
+                    files.append(Section(name, f.read(20_000).decode("utf-8", "replace"), priority=1))
         packed = pack([Section("pytest output", failed.output, priority=2), *files], 12_000)
         try:
             answer = self.team.ask("start-project",
@@ -197,11 +202,17 @@ def compare(repo: Path, cache: Path, base: str | None = None, team: Team | None 
         snapshot_commit(repo, start, old)
         with ThreadPoolExecutor(2) as pool:  # separate sandboxes, so they cannot affect each other
             before, after = pool.map(runner.run, (old, new))
-        if not after.passed and (setup := runner.suggest(new, after)):
-            retry = runner.run(new, setup)
-            if retry.passed:
-                after, before = retry, runner.run(old, setup)
+        setup, last = Setup(), after
+        for _ in range(3 if team and not after.passed else 0):  # fixing one gap often reveals the next
+            more = runner.suggest(new, last)
+            if not more or (set(more.packages) <= set(setup.packages) and more.env.items() <= setup.env.items()):
+                break
+            setup = Setup(packages=[*setup.packages, *more.packages], env={**setup.env, **more.env})
+            last = runner.run(new, setup)
+            if last.passed:
+                before, after = runner.run(old, setup), last
                 after.notes.append(f"started with the model's suggestion: packages {setup.packages}, variables {sorted(setup.env)}")
+                break
         if after.setup and after.setup.packages:
             after.notes.append(f"added packages the tests needed: {', '.join(after.setup.packages)}")
         result = Comparison(start[:12], before, after, accept_dropped=accept_dropped)

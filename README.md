@@ -18,6 +18,7 @@ pip install ./SafeLane-V2
 cd your-project
 safelane check            # check everything since you left the main branch
 safelane check --ai       # also ask your model where to look more closely
+safelane test             # run the tests before and after your change, in a sandbox
 safelane install-hook     # check every `git push`, whoever or whatever runs it
 safelane doctor           # show what works on this machine
 ```
@@ -31,6 +32,21 @@ safelane doctor           # show what works on this machine
 The hook checks the commits being pushed, not the files on disk, and also finds secrets that a later
 commit removed. An agent can skip a git hook with `--no-verify`. The hook gives fast feedback; the required check
 on GitHub is what will actually hold a merge.
+
+## Did the change break or drop any tests?
+
+`safelane test` works on Python repositories it has never seen. It reads what the project needs, installs it from
+PyPI, and runs the project's own tests twice inside the sandbox: on the version you branched from, and on your change.
+
+- It blocks when a test that used to pass now **fails, is skipped or is gone**. Coding agents sometimes reach green
+  that way. If a removal is intended, a person can add `--accept-dropped`.
+- Tests that already failed before are not blamed on the change.
+- If the tests do not start, the result is "inconclusive", never a pass. With `--ai`, your model may suggest missing
+  package names and dummy settings; it cannot run anything.
+
+Limits: Python only. There is no network or database inside, so tests that need one fail both before and after. The
+results are printed by the tested code, so this catches mistakes and shortcuts, not deliberate forgery. Passing tests
+do not mean the change is secure.
 
 ## Choose your model
 
@@ -75,7 +91,7 @@ sudo apt-get update && sudo apt-get install -y runsc
 | Part | State |
 |---|---|
 | `safelane check`, git hook, model choice, budgets, audit log | Works |
-| Sandbox | Works; nothing calls it yet except `safelane doctor` |
+| `safelane test` and the sandbox | Works for Python |
 | Web dashboard and GitHub webhook | Works, with v2's security holes closed |
 | Proving a bug, fixing it, verifying the fix | Not built yet |
 | Evals against Semgrep and a plain agent | Not built yet |
