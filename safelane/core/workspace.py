@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from safelane.core.sandbox import GUEST_UID
 
 SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*",
                 ".netrc", ".npmrc", ".pypirc", "credentials.json", "service-account*.json")
@@ -53,9 +56,54 @@ def snapshot(repo: Path, dest: Path) -> Snapshot:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target, follow_symlinks=False)
         snap.files += 1
-    for path in (dest, *dest.rglob("*")):  # the sandbox runs as an unprivileged user
+    _open_up(dest)
+    return snap
+
+
+def _open_up(dest: Path) -> None:
+    """Let the sandbox's unprivileged user use the copy."""
+    for path in (dest, *dest.rglob("*")):
+        if os.geteuid() == 0:  # some tests change times or modes, which only an owner may do
+            os.chown(path, GUEST_UID, GUEST_UID, follow_symlinks=False)
         if not path.is_symlink():
             path.chmod(0o777 if path.is_dir() else path.stat().st_mode | 0o666)
+
+
+def snapshot_commit(repo: Path, commit: str, dest: Path) -> Snapshot:
+    """Write one commit's files. Read from the object store, so no checkout, filter, hook or
+    export rule from the repository takes part."""
+    snap, links, wanted = Snapshot(dest), [], []
+    for entry in filter(None, git(repo, "ls-tree", "-r", "-z", commit).split("\0")):
+        meta, name = entry.split("\t", 1)
+        mode, kind, sha = meta.split()
+        parts = Path(name).parts
+        if kind != "blob" or Path(name).is_absolute() or ".." in parts or ".git" in parts:
+            continue
+        if is_secret(parts[-1]):
+            snap.withheld.append(name)
+        else:
+            wanted.append((mode, sha, name))
+    done = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], input="".join(f"{s}\n" for _, s, _ in wanted).encode(),
+                          capture_output=True, check=True)
+    data, at = done.stdout, 0
+    for mode, _, name in wanted:
+        end = data.index(b"\n", at)
+        size = int(data[at:end].split()[2])
+        body, at = data[end + 1:end + 1 + size], end + 2 + size
+        if mode == "120000":
+            links.append((name, body))
+            continue
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        target.chmod(0o755 if mode == "100755" else 0o644)
+        snap.files += 1
+    for name, body in links:  # last, so no file can be written through a link
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(body.decode("utf-8", "surrogateescape"))
+        snap.files += 1
+    _open_up(dest)
     return snap
 
 

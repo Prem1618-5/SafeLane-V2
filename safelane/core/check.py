@@ -103,7 +103,7 @@ def _new_files(repo: Path) -> tuple[str, list[str]]:
 
 def check(repo: Path, base: str | None = None, team: Team | None = None) -> CheckResult:
     """Check the working copy: committed, staged, unstaged and new files."""
-    repo = _root(repo)
+    repo = root(repo)
     start = git(repo, "merge-base", "--end-of-options", base or find_base(repo), "HEAD").strip()
     extra, problems = _new_files(repo)
     return _run(repo, start, _diff(repo, "diff", start) + extra, problems, None, team)
@@ -112,7 +112,7 @@ def check(repo: Path, base: str | None = None, team: Team | None = None) -> Chec
 def check_push(repo: Path, remote: str, refs: str, team: Team | None = None) -> list[CheckResult]:
     """Check exactly the commits being pushed, which may differ from the files on disk.
     `refs` is what git gives a pre-push hook: "<local ref> <sha> <remote ref> <sha>" per line."""
-    repo, results = _root(repo), []
+    repo, results = root(repo), []
     for line in refs.splitlines():
         _, sha, _, _ = line.split()
         if set(sha) == {"0"}:
@@ -134,7 +134,7 @@ def check_push(repo: Path, remote: str, refs: str, team: Team | None = None) -> 
     return results
 
 
-def _root(repo: Path) -> Path:
+def root(repo: Path) -> Path:
     return Path(git(repo, "rev-parse", "--show-toplevel").rstrip("\n"))
 
 

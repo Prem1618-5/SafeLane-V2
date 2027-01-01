@@ -8,10 +8,11 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from safelane.ai.config import config_path, load_team
+from safelane.ai.config import config_path, load_team, state_dir
 from safelane.ai.providers import ProviderError
 from safelane.core import sandbox
 from safelane.core.check import CheckResult, check, check_push
+from safelane.core.testrun import compare
 from safelane.core.workspace import hooks_dir
 
 HOOK_MARK = "# installed by safelane"
@@ -59,6 +60,32 @@ def _show(r: CheckResult, team) -> None:
         print(_safe(f"  not analysed: {reason}"))
     reviewed = f", AI review of {r.ai_reviewed} files" if team else ""
     print(f"  Checked: risky text in added lines{reviewed}. No attacks were run.")
+
+
+def _test(args) -> int:
+    team = None
+    try:
+        team = load_team() if args.ai else None
+        r = compare(Path(args.path), state_dir(), args.base, team, args.accept_dropped)
+    except (RuntimeError, OSError, ValueError) as e:  # includes SandboxUnavailable
+        print(f"Could not analyse: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"verdict": r.verdict, "exit_code": r.exit_code, "base": r.base, "broken": r.broken, "dropped": r.dropped,
+                          "flaky": sorted(r.flaky), "not_analysed": r.not_analysed, "notes": r.after.notes,
+                          "passed_before": len(r.before.passed), "passed_after": len(r.after.passed)}, indent=2))
+        return r.exit_code
+    print(f"SafeLane tests: {r.verdict.upper()}  (compared with {r.base})")
+    print(f"  passed {len(r.before.passed)} -> {len(r.after.passed)}, failed {len(r.before.failed)} -> {len(r.after.failed)}")
+    for label, names in (("broken", r.broken), ("dropped", r.dropped), ("flaky", sorted(r.flaky))):
+        for name in names[:20]:
+            print(_safe(f"  {label:8} {name}"))
+        if len(names) > 20:
+            print(f"  {label:8} ... and {len(names) - 20} more")
+    for reason in [f"not analysed: {x}" for x in r.not_analysed] + [f"note: {x}" for x in r.after.notes]:
+        print(_safe(f"  {reason}"))
+    print("  Ran the repository's own tests in the sandbox. Passing tests do not mean the change is secure.")
+    return r.exit_code
 
 
 def _doctor(args) -> int:
@@ -109,6 +136,13 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--json", action="store_true")
     c.add_argument("--pre-push", metavar="REMOTE", help="check the refs git gives a pre-push hook on stdin")
     c.set_defaults(run=_check)
+    t = commands.add_parser("test", help="run the repo's tests before and after this change, in the sandbox")
+    t.add_argument("path", nargs="?", default=".")
+    t.add_argument("--base", help="branch the change will merge into (default: detected)")
+    t.add_argument("--ai", action="store_true", help="let your model suggest missing packages if the tests do not start")
+    t.add_argument("--json", action="store_true")
+    t.add_argument("--accept-dropped", action="store_true", help="the listed tests were removed or skipped on purpose")
+    t.set_defaults(run=_test)
     d = commands.add_parser("doctor", help="show what works on this machine")
     d.set_defaults(run=_doctor)
     h = commands.add_parser("install-hook", help="check every git push in this repository")

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -109,7 +110,7 @@ def test_hook_stops_a_push_and_ignores_a_planted_module(repo, tmp_path):
     run_git(repo, "add", ".")
     run_git(repo, "commit", "-qm", "x")
     push = subprocess.run(["git", "-C", str(repo), "push", "origin", "work"], capture_output=True, text=True,
-                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "PYTHONPATH": str(ROOT)})
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "PYTHONPATH": f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"})
     assert push.returncode != 0 and "BLOCKED" in push.stdout + push.stderr
     assert "PLANTED" not in push.stdout + push.stderr
 

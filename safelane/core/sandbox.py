@@ -16,6 +16,7 @@ perfect; a bug in gVisor itself or a hardware side channel is outside what this 
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import shutil
@@ -72,7 +73,7 @@ def find_runsc() -> str:
     return path
 
 
-def _spec(argv, rootfs: Path, env, limits: Limits, workspace: Path | None, mounts, cwd) -> dict:
+def _spec(argv, rootfs: Path, env, limits: Limits, workspace: Path | None, mounts, cwd, hidden) -> dict:
     size = limits.memory_mb * 1024 * 1024
     binds = [{"destination": "/proc", "type": "proc", "source": "proc"},
              {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
@@ -80,6 +81,8 @@ def _spec(argv, rootfs: Path, env, limits: Limits, workspace: Path | None, mount
              {"destination": "/usr", "type": "bind", "source": "/usr", "options": ["ro", "rbind"]}]
     binds += [{"destination": m.target, "type": "bind", "source": str(m.source.resolve()), "options": ["ro", "rbind"]}
               for m in mounts]
+    # Packages installed on this machine would make results differ from one machine to the next.
+    binds += [{"destination": d, "type": "tmpfs", "source": "tmpfs", "options": ["ro"]} for d in hidden]
     if workspace:
         binds.append({"destination": GUEST_WORKSPACE, "type": "bind", "source": str(workspace.resolve()),
                       "options": ["rw", "rbind"]})  # writes land in the in-memory overlay
@@ -96,7 +99,9 @@ def _spec(argv, rootfs: Path, env, limits: Limits, workspace: Path | None, mount
             "noNewPrivileges": True,
             "capabilities": {"bounding": [], "effective": [], "permitted": [], "inheritable": [], "ambient": []},
             "rlimits": [
-                {"type": "RLIMIT_AS", "hard": size, "soft": size},
+                # Address space, not use: threads reserve far more than they touch. Real use is
+                # limited by the cgroup (as root) and by the watchdog in run().
+                {"type": "RLIMIT_AS", "hard": 4 * size, "soft": 4 * size},
                 {"type": "RLIMIT_NOFILE", "hard": 512, "soft": 512},
                 {"type": "RLIMIT_CORE", "hard": 0, "soft": 0},
             ],
@@ -145,20 +150,22 @@ def _tree_memory(pid: int) -> int:
 
 
 def run(argv: list[str], *, workspace: Path | None = None, env: dict[str, str] | None = None,
-        mounts: tuple[Mount, ...] = (), cwd: str | None = None, limits: Limits = Limits()) -> SandboxResult:
+        mounts: tuple[Mount, ...] = (), cwd: str | None = None, limits: Limits = Limits(),
+        hide_system_packages: bool = False) -> SandboxResult:
     """Run `argv` in a fresh sandbox and destroy it. `workspace` appears at /work."""
     runsc = find_runsc()
     rootless = os.geteuid() != 0
     name = f"safelane-{uuid.uuid4().hex}"
+    hidden = system_package_dirs() if hide_system_packages else []
     base = Path(tempfile.mkdtemp(prefix="safelane-sbx-"))
     flags = [runsc, "--root", str(base / "state"), "--network=none", "--overlay2=all:memory"]
     if rootless:
-        flags += ["--rootless", "--ignore-cgroups"]  # limits still apply: RLIMIT_AS and the watchdog below
+        flags += ["--rootless", "--ignore-cgroups"]  # the watchdog below still limits memory
     try:
         (base / "state").mkdir()
         rootfs = _rootfs(base, mounts)
         (base / "config.json").write_text(json.dumps(
-            _spec(argv, rootfs, env or {}, limits, workspace, mounts, cwd)))
+            _spec(argv, rootfs, env or {}, limits, workspace, mounts, cwd, hidden)))
         start = time.monotonic()
         proc = subprocess.Popen([*flags, "run", "--bundle", str(base), name], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
@@ -237,14 +244,28 @@ print(",".join(ok))
 GUARANTEES = frozenset({"no-network", "own-kernel", "clean-env", "no-host-files"})
 
 
-def system_python() -> str:
-    """A Python that exists inside the sandbox, i.e. a real file under /usr."""
-    for name in ("python3.13", "python3.12", "python3.11", "python3"):
+def system_pythons() -> list[tuple[str, str]]:
+    """(version, path) of each Python that exists inside the sandbox, newest first."""
+    found = []
+    for minor in range(20, 7, -1):
         for folder in ("/usr/bin", "/usr/local/bin"):
-            real = os.path.realpath(f"{folder}/{name}")
+            real = os.path.realpath(f"{folder}/python3.{minor}")
             if os.access(real, os.X_OK) and real.startswith("/usr/"):
-                return real
-    raise SandboxUnavailable("No system Python found under /usr to run inside the sandbox.")
+                found.append((f"3.{minor}", real))
+                break
+    if not found:
+        raise SandboxUnavailable("No system Python found under /usr to run inside the sandbox.")
+    return found
+
+
+def system_python() -> str:
+    return system_pythons()[0][1]
+
+
+def system_package_dirs() -> list[str]:
+    patterns = ("/usr/lib/python3/dist-packages", "/usr/lib/python3*/site-packages",
+                "/usr/local/lib/python3*/dist-packages", "/usr/local/lib/python3*/site-packages")
+    return sorted(d for p in patterns for d in glob.glob(p) if os.path.isdir(d) and not os.path.islink(d))
 
 
 def self_test() -> frozenset[str]:

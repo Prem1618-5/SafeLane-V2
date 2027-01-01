@@ -10,7 +10,8 @@ from safelane.core import sandbox
 from safelane.core.sandbox import Limits, Mount, SandboxUnavailable, run
 from safelane.core.workspace import snapshot
 
-needs_gvisor = pytest.mark.skipif(not shutil.which("runsc"), reason="gVisor is not installed")
+needs_gvisor = pytest.mark.skipif(not shutil.which("runsc") or "gvisor" in open("/proc/version").read().lower(),
+                                  reason="gVisor is not installed, or this already runs inside it")
 
 
 def py(code, **kw):

@@ -3,7 +3,7 @@ name = "safelane"
 version = "3.0.0.dev0"
 description = "Checks code changes, from people or coding agents, before they ship"
 requires-python = ">=3.12"
-dependencies = ["httpx>=0.25", "pydantic>=2.5"]
+dependencies = ["httpx>=0.25", "packaging>=23", "pydantic>=2.5", "uv>=0.5"]
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=2.0"]
