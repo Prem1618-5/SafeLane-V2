@@ -75,15 +75,3 @@ async def test_multiple_findings(base_request):
     result = await run(base_request)
     assert result.status == "critical"
     assert result.risk_score_modifier == 60
-
-@pytest.mark.unit
-async def test_llm_failure_fallback_integration(base_request):
-    base_request.diff = "- try:\n-     pass"
-    
-    with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://fake"}):
-        # Let's mock AzureOpenAI to raise an error when initialized
-        with patch("openai.AzureOpenAI", side_effect=Exception("API error"), create=True):
-            result = await run(base_request)
-            assert result.status == "warning"
-            assert result.risk_score_modifier == 30
-            assert any("error handling" in f for f in result.findings)

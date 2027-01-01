@@ -27,13 +27,13 @@ fi
 
 echo "== Installing"
 python3 -m venv .venv
-.venv/bin/pip install -q --disable-pip-version-check -r requirements.txt .
+.venv/bin/pip install -q --disable-pip-version-check -r requirements.txt '.[anthropic]'
 
 echo "== Sandbox"
 .venv/bin/python -c 'from safelane.core.sandbox import self_test; print("  " + ", ".join(sorted(self_test())))'
 
 echo "== Tests"
-.venv/bin/python -m pytest -q -n auto -p no:cacheprovider
+.venv/bin/python -m pytest -q -n auto -p no:cacheprovider --disable-warnings
 
 echo "== Dashboard"
 (cd platform_app/frontend && npm ci --silent && npm run build --silent >/dev/null)
