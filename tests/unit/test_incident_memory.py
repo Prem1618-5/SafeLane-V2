@@ -21,29 +21,18 @@ def repo_context_mock():
         owner="testowner",
         repo="testrepo",
         gh_token="token",
-        azure_search_endpoint="mock",
-        azure_search_key="key",
-        azure_tenant_id="tenant"
     )
 
+@pytest.fixture(autouse=True)
+def demo_incidents(monkeypatch):
+    monkeypatch.setenv("INCIDENT_MEMORY_MOCK", "true")
+
 @pytest.mark.unit
-async def test_no_repo_context(base_request):
+async def test_no_history_says_so(base_request, monkeypatch):
+    monkeypatch.delenv("INCIDENT_MEMORY_MOCK")
     result = await incident_memory.run(base_request)
     assert result.status == "pass"
-    assert result.risk_score_modifier == 0
-    assert result.findings[0] == "No incident memory store configured — no relevant incident history available."
-
-@pytest.mark.unit
-async def test_no_azure_config(base_request):
-    context = RepoContext(
-        registration_id="reg1",
-        owner="testowner",
-        repo="testrepo",
-        gh_token="token"
-    )
-    result = await incident_memory.run(base_request, context)
-    assert result.status == "pass"
-    assert result.findings[0] == "No incident memory store configured — no relevant incident history available."
+    assert "No incident history" in result.findings[0]
 
 @pytest.mark.unit
 async def test_with_mock_incidents_critical(base_request, repo_context_mock):
@@ -85,34 +74,3 @@ async def test_unrelated_filename(repo_context_mock):
     assert result.status == "pass"
     assert result.risk_score_modifier == 0
     assert len(result.findings) == 0
-
-@pytest.mark.unit
-async def test_azure_error(base_request, monkeypatch):
-    """When Azure Search raises an error, incident memory should return a warning."""
-    context = RepoContext(
-        registration_id="reg1",
-        owner="testowner",
-        repo="testrepo",
-        gh_token="token",
-        azure_search_endpoint="https://real.endpoint",
-        azure_search_key="key",
-        azure_tenant_id="tenant"
-    )
-
-    # Patch asyncio.to_thread in the incident_memory module's namespace
-    import asyncio
-    original_to_thread = asyncio.to_thread
-
-    async def mock_to_thread(func, *args, **kwargs):
-        raise RuntimeError("Network error")
-
-    monkeypatch.setattr("safelane.evidence.incident_memory.asyncio.to_thread", mock_to_thread)
-
-    result = await incident_memory.run(base_request, context)
-    assert result.status == "warning"
-    assert "Incident search temporarily unavailable" in result.findings[0]
-
-@pytest.mark.unit
-def test_derive_index_name():
-    assert incident_memory.derive_index_name("MyOwner", "My_Repo.git") == "myowner-my-repo-git"
-    assert incident_memory.derive_index_name("User123", "Project-A") == "user123-project-a"

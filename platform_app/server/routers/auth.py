@@ -19,7 +19,11 @@ _oauth_states: set[str] = set()
 _oauth_verifiers: dict[str, str] = {}  # state -> code_verifier
 
 GITHUB_OAUTH_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
-OAUTH_SCOPES = "repo,read:user,read:org"
+# Least privilege: public repositories only. Private code needs the GitHub App, because OAuth
+# has no read-only scope for private repositories ("repo" grants full read/write).
+OAUTH_SCOPES = os.environ.get("GITHUB_OAUTH_SCOPES", "read:user,public_repo")
+STATE_COOKIE_NAME = "safelane_oauth_state"
+STATE_MAX_AGE = 600
 
 # Cookie config
 SESSION_COOKIE_NAME = "safelane_session"
@@ -56,14 +60,22 @@ async def github_login():
         f"&code_challenge={code_challenge}"
         f"&code_challenge_method=S256"
     )
-    return RedirectResponse(url=redirect_url)
+    response = RedirectResponse(url=redirect_url)
+    # Bind the flow to this browser, so nobody can complete their own login in someone else's.
+    response.set_cookie(
+        key=STATE_COOKIE_NAME, value=state, httponly=True, samesite="lax",
+        secure=os.environ.get("COOKIE_SECURE", "true").lower() != "false",
+        max_age=STATE_MAX_AGE, path="/api/auth",
+    )
+    return response
 
 
 @router.get("/github/callback")
-async def github_callback(code: str = Query(...), state: str = Query(...)):
+async def github_callback(request: Request, code: str = Query(...), state: str = Query(...)):
     """Handle the OAuth callback from GitHub. Exchange code for token, create session."""
     # Verify CSRF state
-    if state not in _oauth_states:
+    cookie_state = request.cookies.get(STATE_COOKIE_NAME, "")
+    if state not in _oauth_states or not secrets.compare_digest(cookie_state.encode(), state.encode()):
         raise HTTPException(status_code=400, detail="Invalid OAuth state parameter")
     _oauth_states.discard(state)
 

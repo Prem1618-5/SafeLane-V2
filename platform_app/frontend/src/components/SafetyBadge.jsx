@@ -18,6 +18,9 @@ export function DecisionBadge({ decision }) {
   } else if (isBlocked) {
     bgClass = 'bg-red-50 text-red-700 border-red-200';
     dotClass = 'bg-red-500';
+  } else if (normalized === 'INCONCLUSIVE') {
+    bgClass = 'bg-amber-50 text-amber-700 border-amber-200';
+    dotClass = 'bg-amber-500';
   }
 
   return (
@@ -69,7 +72,7 @@ export function EvidenceStatusBadge({ status }) {
 // Backward-compatible default export for any remaining call sites
 export default function SafetyBadge({ status }) {
   const upper = (status || '').toUpperCase();
-  if (upper === 'GREENLIGHT' || upper === 'BLOCKED') {
+  if (upper === 'GREENLIGHT' || upper === 'BLOCKED' || upper === 'INCONCLUSIVE') {
     return <DecisionBadge decision={status} />;
   }
   return <EvidenceStatusBadge status={status} />;

@@ -43,6 +43,11 @@ MODULE_WEIGHTS: dict[str, float] = {
 }
 
 
+# Shown for context, but never able to block a change or lower its score: a correct change
+# is not wrong because it was opened on a Friday.
+ADVISORY_MODULES: frozenset[str] = frozenset({"release_context"})
+
+
 # ── Evidence result (every evidence module returns exactly this) ──
 
 class EvidenceResult(BaseModel):
@@ -53,6 +58,7 @@ class EvidenceResult(BaseModel):
     risk_score_modifier: int = Field(ge=0, le=100)
     findings: list[str] = Field(default_factory=list)
     recommended_action: str
+    analysed: bool = True  # False when the module could not do its job
 
     @property
     def label(self) -> str:
@@ -85,6 +91,7 @@ class PRPayload(BaseModel):
     timestamp: datetime | None = None
     head_sha: str | None = None
     skip_autofix: bool = False
+    incomplete_reason: str | None = None  # why the change could not be read in full
 
 
 # ── Analysis request (what evidence modules receive) ─────────
@@ -122,12 +129,6 @@ class RepoContext(BaseModel):
     owner: str = ""
     repo: str = ""
     gh_token: str | None = None  # decrypted PAT, in-memory only
-    azure_search_endpoint: str | None = None
-    azure_search_key: str | None = None
-    azure_tenant_id: str | None = None
-    azure_workspace_id: str | None = None
-    azure_customer_id: str | None = None
-    azure_search_index: str | None = None
     rollback_strategy: Literal["branch", "direct"] = "branch"
     custom_holiday_dates: list[str] | None = None
     deploy_window_start_utc: int | None = None
@@ -139,23 +140,26 @@ class RepoContext(BaseModel):
 class VerdictReport(BaseModel):
     """
     Final pipeline output. Enforced invariants via model_validator:
-      - Any critical EvidenceResult → decision must be 'blocked'.
+      - Any critical EvidenceResult except release timing → decision must be 'blocked'.
       - confidence_score < 70 → decision must be 'blocked'.
+      - anything left unanalysed → decision must not be 'greenlight'.
       - decision == 'greenlight' → rollback_playbook must be None.
     """
 
     confidence_score: int = Field(ge=0, le=100)
-    decision: Literal["greenlight", "blocked"]
+    decision: Literal["greenlight", "blocked", "inconclusive"]
     risk_brief: str
     rollback_playbook: str | None = None
     evidence_results: list[EvidenceResult] = Field(default_factory=list)
     security_findings: list[SecurityFinding] = Field(default_factory=list)
     score_breakdown: dict[str, float] | None = None
+    not_analysed: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def enforce_invariants(self) -> "VerdictReport":
         has_critical_evidence = any(
-            r.status == "critical" for r in self.evidence_results
+            r.status == "critical" and r.module not in ADVISORY_MODULES
+            for r in self.evidence_results
         )
         has_critical_security = any(
             f.severity == "critical" for f in self.security_findings
@@ -174,6 +178,9 @@ class VerdictReport(BaseModel):
                 raise ValueError(
                     "confidence_score < 70 requires decision='blocked'"
                 )
+
+        if self.not_analysed and self.decision == "greenlight":
+            raise ValueError("unanalysed input cannot be decision='greenlight'")
 
         # Greenlight must not carry a rollback playbook
         if self.decision == "greenlight" and self.rollback_playbook is not None:

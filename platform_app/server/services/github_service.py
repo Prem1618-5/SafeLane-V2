@@ -171,3 +171,50 @@ async def post_commit_status(token: str, owner: str, repo: str, sha: str, state:
             }
         )
         return response.status_code == 201
+
+
+async def user_administers_repo(token: str, owner: str, repo: str) -> bool:
+    """True only if GitHub says this token's user has admin permission. Any error is a no."""
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.v3+json"},
+            )
+        return resp.status_code == 200 and resp.json().get("permissions", {}).get("admin") is True
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+MAX_FILE_PAGES = 30  # GitHub lists at most 3000 files per PR
+
+
+async def get_pr_change(token: str, repo_full_name: str, number: int) -> tuple[str, list[str], str | None]:
+    """Fetch a PR's diff and every changed file.
+
+    Returns (diff, files, problem). `problem` is set whenever the change could not be read in
+    full; callers must report the analysis as incomplete rather than treat it as an empty change.
+    """
+    url = f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls/{number}"
+    auth = {"Authorization": f"Bearer {token}", "User-Agent": "SafeLane"}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(url, headers={**auth, "Accept": "application/vnd.github.v3.diff"})
+            if resp.status_code != 200:
+                return "", [], f"GitHub did not return the diff (HTTP {resp.status_code})."
+            files: list[str] = []
+            for page in range(1, MAX_FILE_PAGES + 1):
+                listing = await client.get(
+                    f"{url}/files", params={"per_page": 100, "page": page},
+                    headers={**auth, "Accept": "application/vnd.github.v3+json"},
+                )
+                if listing.status_code != 200:
+                    return resp.text, files, f"GitHub did not list every changed file (HTTP {listing.status_code})."
+                batch = [f["filename"] for f in listing.json()]
+                files.extend(batch)
+                if len(batch) < 100:
+                    return resp.text, files, None
+            return resp.text, files, "The change has more files than GitHub will list."
+    except (httpx.HTTPError, ValueError, KeyError) as e:
+        logger.error("Could not fetch PR %s#%s: %s", repo_full_name, number, type(e).__name__)
+        return "", [], f"Could not reach GitHub ({type(e).__name__})."

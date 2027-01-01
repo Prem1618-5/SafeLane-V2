@@ -80,7 +80,7 @@ def test_hmac_missing_signature(monkeypatch):
 
 @pytest.mark.unit
 def test_hmac_no_secret_configured(monkeypatch):
-    """When no secret is configured, verification is bypassed (with warning)."""
+    """Without a secret nothing can be verified, so every webhook is refused."""
     monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
 
@@ -94,7 +94,7 @@ def test_hmac_no_secret_configured(monkeypatch):
         json=payload,
         headers={"x-github-event": "pull_request"},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 503
 
 
 @pytest.mark.unit

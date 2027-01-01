@@ -6,6 +6,7 @@ from platform_app.server.services.db import (
     get_analysis_by_sha, set_registration_inactive,
 )
 from platform_app.server.services.auth_service import decrypt_token
+from platform_app.server.services.github_service import get_pr_change
 from safelane.contracts import PRPayload, RepoContext
 from safelane.fabric.controller import orchestrate
 import asyncio
@@ -37,10 +38,6 @@ async def bootstrap_repository(registration_id: int):
         owner=reg.owner,
         repo=reg.repo,
         gh_token=token,
-        azure_search_endpoint=reg.azure_search_endpoint,
-        azure_search_key=reg.azure_search_key,
-        azure_tenant_id=reg.azure_tenant_id,
-        azure_workspace_id=reg.azure_workspace_id,
     )
 
     try:
@@ -82,28 +79,16 @@ async def bootstrap_repository(registration_id: int):
                     # C2: Skip analysis if this exact (reg, PR, SHA) was already analyzed
                     if head_sha:
                         existing = await get_analysis_by_sha(registration_id, pr_number, head_sha)
-                        if existing:
+                        if existing and existing.decision != "inconclusive":
                             prs_skipped += 1
                             logger.debug(f"Skipping PR #{pr_number} sha={head_sha[:7]} — already analyzed")
                             continue
 
-                    diff_text = ""
-                    changed_files = []
                     try:
-                        diff_resp = await client.get(
-                            f"{GITHUB_API_BASE}/repos/{reg.owner}/{reg.repo}/pulls/{pr_number}",
-                            headers={**headers, "Accept": "application/vnd.github.v3.diff"},
+                        diff_text, changed_files, problem = await get_pr_change(
+                            token, f"{reg.owner}/{reg.repo}", pr_number
                         )
-                        if diff_resp.status_code == 200:
-                            diff_text = diff_resp.text
 
-                        files_resp = await client.get(
-                            f"{GITHUB_API_BASE}/repos/{reg.owner}/{reg.repo}/pulls/{pr_number}/files",
-                            headers={**headers, "Accept": "application/vnd.github.v3+json"},
-                        )
-                        if files_resp.status_code == 200:
-                            changed_files = [f["filename"] for f in files_resp.json()]
-                            
                         payload = PRPayload(
                             pr_number=pr_number,
                             repo=f"{reg.owner}/{reg.repo}",
@@ -111,6 +96,7 @@ async def bootstrap_repository(registration_id: int):
                             diff=diff_text,
                             timestamp=pr.get("updated_at", "1970-01-01T00:00:00Z"),
                             head_sha=head_sha,
+                            incomplete_reason=problem,
                         )
                         report = await orchestrate(payload, repo_context)
                         await save_analysis_record(

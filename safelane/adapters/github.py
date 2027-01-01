@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Request, BackgroundTasks, HTTPException, Header
 from safelane.contracts import PRPayload, RepoContext
 from safelane.fabric.controller import orchestrate
-from safelane.fabric.publisher import publish_verdict, publish_commit_verdict
+from safelane.fabric.publisher import publish_verdict, publish_commit_verdict, publish_status, status_for
 
 logger = logging.getLogger('safelane.server')
 
@@ -42,10 +42,6 @@ async def get_repo_context(repo: str) -> Optional[RepoContext]:
                 owner=owner,
                 repo=repo_name,
                 gh_token=token,
-                azure_search_endpoint=registration.azure_search_endpoint,
-                azure_search_key=registration.azure_search_key,
-                azure_tenant_id=registration.azure_tenant_id,
-                azure_workspace_id=registration.azure_workspace_id,
                 rollback_strategy=registration.rollback_strategy or "branch",
                 custom_holiday_dates=custom_holidays,
                 deploy_window_start_utc=registration.deploy_window_start_utc,
@@ -74,6 +70,9 @@ async def health():
 async def _run_analysis(payload: PRPayload, repo_context: RepoContext):
     try:
         report = await orchestrate(payload, repo_context)
+        # The status comes first: it is what can hold the merge, the comment only explains it.
+        if payload.head_sha:
+            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, *status_for(report))
         await publish_verdict(report, payload.repo, payload.pr_number, repo_context.gh_token)
 
         # Persist analysis record to DB
@@ -90,6 +89,8 @@ async def _run_analysis(payload: PRPayload, repo_context: RepoContext):
 
     except Exception as e:
         logger.error(f"Analysis failed: {e}")
+        if payload.head_sha:
+            await publish_status(payload.repo, payload.head_sha, repo_context.gh_token, "error", "SafeLane could not complete the analysis")
 
 async def _run_push_analysis(payload: PRPayload, repo_context: RepoContext):
     try:
@@ -121,16 +122,14 @@ async def webhook_pr(
     body = await request.body()
     secret = os.environ.get("GITHUB_WEBHOOK_SECRET")
 
-    if secret:
-        if not x_hub_signature_256:
-            raise HTTPException(status_code=401, detail="Missing signature")
-
-        expected_mac = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-        expected_sig = f"sha256={expected_mac}"
-        if not hmac.compare_digest(x_hub_signature_256, expected_sig):
-            raise HTTPException(status_code=401, detail="Invalid signature")
-    else:
-        logger.warning("GITHUB_WEBHOOK_SECRET is not set, bypassing verification. Set it for production use.")
+    if not secret:
+        logger.error("GITHUB_WEBHOOK_SECRET is not set; refusing unverifiable webhook.")
+        raise HTTPException(status_code=503, detail="Webhook verification is not configured")
+    if not x_hub_signature_256:
+        raise HTTPException(status_code=401, detail="Missing signature")
+    expected_sig = f"sha256={hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()}"
+    if not hmac.compare_digest(x_hub_signature_256.encode(), expected_sig.encode()):
+        raise HTTPException(status_code=401, detail="Invalid signature")
 
     data = await request.json()
 
@@ -165,11 +164,13 @@ async def webhook_pr(
         
         diff_text = ""
         changed_files = []
+        problem = None
         try:
             from platform_app.server.services.github_service import get_compare_diff
             diff_text, changed_files = await get_compare_diff(repo_context.gh_token, repo_context.owner, repo_context.repo, before, after)
         except Exception as e:
             logger.error(f"Failed to fetch push diff: {e}")
+            problem = "Could not fetch the pushed change from GitHub."
             
         payload = PRPayload(
             pr_number=0,
@@ -179,6 +180,7 @@ async def webhook_pr(
             timestamp=data.get("head_commit", {}).get("timestamp", "1970-01-01T00:00:00Z"),
             head_sha=after,
             skip_autofix=False,
+            incomplete_reason=problem,
         )
 
         background_tasks.add_task(_run_push_analysis, payload, repo_context)
@@ -186,29 +188,13 @@ async def webhook_pr(
 
     pr_data = data.get("pull_request", {})
 
-    # Fetch real PR diff and changed files from GitHub API
-    diff_text = ""
-    changed_files = []
-    try:
-        import httpx
-
-        async with httpx.AsyncClient() as client:
-            headers = {"Authorization": f"Bearer {repo_context.gh_token}", "User-Agent": "SafeLane"}
-            diff_resp = await client.get(
-                f"https://api.github.com/repos/{repo_name}/pulls/{pr_data.get('number', 0)}",
-                headers={**headers, "Accept": "application/vnd.github.v3.diff"},
-            )
-            if diff_resp.status_code == 200:
-                diff_text = diff_resp.text
-
-            files_resp = await client.get(
-                f"https://api.github.com/repos/{repo_name}/pulls/{pr_data.get('number', 0)}/files",
-                headers={**headers, "Accept": "application/vnd.github.v3+json"},
-            )
-            if files_resp.status_code == 200:
-                changed_files = [f["filename"] for f in files_resp.json()]
-    except Exception as e:
-        logger.error(f"Failed to fetch PR details from GitHub: {e}")
+    from platform_app.server.services.github_service import get_pr_change
+    head_sha = pr_data.get("head", {}).get("sha", "")
+    if head_sha:
+        await publish_status(repo_name, head_sha, repo_context.gh_token, "pending", "Analysis in progress")
+    diff_text, changed_files, problem = await get_pr_change(
+        repo_context.gh_token, repo_name, pr_data.get("number", 0)
+    )
 
     payload = PRPayload(
         pr_number=pr_data.get("number", 0),
@@ -216,17 +202,10 @@ async def webhook_pr(
         changed_files=changed_files,
         diff=diff_text,
         timestamp=pr_data.get("updated_at", "1970-01-01T00:00:00Z"),
-        head_sha=pr_data.get("head", {}).get("sha", ""),
+        head_sha=head_sha,
         skip_autofix=False,
+        incomplete_reason=problem,
     )
 
     background_tasks.add_task(_run_analysis, payload, repo_context)
     return {"status": "accepted"}
-
-
-@router.post("/analyze")
-async def analyze(payload: PRPayload):
-    """Synchronous analysis endpoint for testing."""
-    repo_context = await get_repo_context(payload.repo)
-    report = await orchestrate(payload, repo_context)
-    return report

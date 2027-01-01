@@ -1,9 +1,7 @@
 import logging
-import os
-import asyncio
 import re
-from typing import Any
 
+from safelane import diffs
 from safelane.contracts import AnalysisRequest, RepoContext, EvidenceResult
 
 logger = logging.getLogger('safelane.change_intelligence')
@@ -11,40 +9,6 @@ logger = logging.getLogger('safelane.change_intelligence')
 ERROR_HANDLING_PATTERN = re.compile(r'(try:|except|catch|\.catch\(|on_error|rescue)', re.IGNORECASE)
 RETRY_PATTERN = re.compile(r'(retry|backoff|timeout|Retry|with_retries|max_retries)', re.IGNORECASE)
 SCHEMA_CHANGE_PATTERN = re.compile(r'(DROP TABLE|DROP COLUMN|ALTER COLUMN|TRUNCATE)', re.IGNORECASE)
-
-def _reword_findings_with_llm(findings: list[str]) -> list[str]:
-    """Call LLM to reword findings for readability. Synchronous."""
-    if not findings:
-        return findings
-
-    try:
-        from openai import AzureOpenAI
-        # Simple client creation (assumes other env vars like AZURE_OPENAI_API_KEY might be set)
-        client = AzureOpenAI(
-            azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-            api_version="2024-02-01",
-            api_key=os.environ.get("AZURE_OPENAI_API_KEY", ""),
-        )
-        # Using a dummy deployment name or reading from env; fallback to a default
-        deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4")
-        
-        prompt = "Reword the following findings for better readability. Do not change the meaning. Return one per line.\n" + "\n".join(findings)
-        
-        response = client.chat.completions.create(
-            model=deployment,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0
-        )
-        
-        content = response.choices[0].message.content
-        if content:
-            new_findings = [line.strip("- *") for line in content.split("\n") if line.strip()]
-            if len(new_findings) > 0:
-                return new_findings
-        return findings
-    except Exception as e:
-        logger.warning(f"LLM enrichment failed, falling back to heuristics: {e}")
-        return findings
 
 async def run(request: AnalysisRequest, repo_context: RepoContext | None = None) -> EvidenceResult:
     logger.info(f"Running Change Intelligence module for PR {request.pr_number}")
@@ -57,10 +21,12 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
             status="warning",
             risk_score_modifier=20,
             findings=["no diff content"],
-            recommended_action="Provide a valid diff for analysis."
+            recommended_action="Provide a valid diff for analysis.",
+            analysed=False,
         )
     
-    lines = request.diff.splitlines()
+    files = diffs.parse(request.diff)
+    lines = [f"+{t}" for f in files for _, t in f.added] + [f"-{t}" for f in files for t in f.removed]
     if len(lines) > 500:
         findings.append("Large change detected (>500 lines), increasing review complexity.")
         
@@ -112,15 +78,6 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
         modifier = 30
         recommended_action = "Ensure removed safety logic is replaced or no longer needed."
     
-    if findings and "AZURE_OPENAI_ENDPOINT" in os.environ:
-        logger.info("Attempting LLM enrichment for findings.")
-        try:
-            enriched_findings = await asyncio.to_thread(_reword_findings_with_llm, findings)
-            # LLM CANNOT change severity, score, or status
-            findings = enriched_findings
-        except Exception as e:
-            logger.warning(f"Unexpected error during LLM enrichment: {e}")
-        
     return EvidenceResult(
         module="change_intelligence",
         status=status,

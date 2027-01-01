@@ -1,9 +1,10 @@
+import hmac
 import os
 import sys
 import logging
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -35,7 +36,7 @@ def _setup_otel(app: FastAPI) -> None:
 
         resource = Resource.create({
             "service.name": os.environ.get("OTEL_SERVICE_NAME", "safelane"),
-            "service.version": "2.0.0",
+            "service.version": "3.0.0-dev",
             "deployment.environment": os.environ.get("RAILWAY_ENVIRONMENT", "production"),
         })
         provider = TracerProvider(resource=resource)
@@ -63,7 +64,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="SafeLane — Change Assurance Platform",
-    version="2.0.0",
+    version="3.0.0-dev",
     lifespan=lifespan,
 )
 
@@ -97,14 +98,19 @@ app.include_router(safelane_router, prefix="", tags=["safelane-compat"], include
 @app.get("/health")
 @app.get("/health/")
 async def health_check():
-    return {"status": "ok", "service": "safelane-platform", "version": "2.0.0"}
+    return {"status": "ok", "service": "safelane-platform", "version": "3.0.0-dev"}
 
 
 # ── Prometheus /metrics endpoint ─────────────────────────────────────────────
 @app.get("/metrics", include_in_schema=False)
-async def metrics():
-    """Expose Prometheus metrics. Protected by a simple bearer token if METRICS_TOKEN is set."""
+async def metrics(request: Request):
+    """Prometheus metrics. Off unless METRICS_TOKEN is set; then the token is required."""
     token = os.environ.get("METRICS_TOKEN")
+    if not token:
+        raise HTTPException(status_code=404, detail="Not Found")
+    supplied = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(status_code=401, detail="Invalid metrics token")
     try:
         from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
@@ -129,8 +135,15 @@ if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
             from fastapi.responses import JSONResponse
             return JSONResponse({"detail": "Not Found"}, status_code=404)
 
-        static_file = FRONTEND_DIST / full_path
-        if static_file.exists() and static_file.is_file():
+        # full_path is attacker-controlled and already URL-decoded: resolve it, then
+        # serve it only if it is still inside the build directory.
+        root = FRONTEND_DIST.resolve()
+        try:
+            static_file = (root / full_path).resolve()
+            servable = static_file.is_relative_to(root) and static_file.is_file()
+        except (ValueError, OSError):  # null bytes, over-long names
+            servable = False
+        if servable:
             return FileResponse(str(static_file))
 
         return FileResponse(str(FRONTEND_DIST / "index.html"))

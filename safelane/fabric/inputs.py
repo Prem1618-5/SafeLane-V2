@@ -1,52 +1,35 @@
+"""Cleaning of untrusted PR text before analysis.
+
+Code is never silently truncated or rewritten: a scanner that quietly drops everything past a
+size cap tells an attacker where to put the payload. Oversized input is reported instead.
+"""
 import unicodedata
-from datetime import datetime, timezone
 from safelane.contracts import PRPayload
 
-MAX_DIFF_CHARS = 100_000
-MAX_PATH_LENGTH = 500
+MAX_DIFF_CHARS = 2_000_000
+MAX_PATH_LENGTH = 1_024
+
 
 def clean_untrusted_text(raw: str, max_length: int) -> str:
-    """Strips null bytes, normalizes unicode NFKC, truncates."""
+    """For display text only: strip null bytes, normalise unicode (NFKC), truncate."""
     if not isinstance(raw, str):
         return ""
-    cleaned = raw.replace('\x00', '')
-    normalized = unicodedata.normalize('NFKC', cleaned)
-    return normalized[:max_length]
+    return unicodedata.normalize("NFKC", raw.replace("\x00", ""))[:max_length]
 
-def normalize_pr_payload(raw: dict) -> PRPayload:
-    """Safe defaults for missing keys, cap diff/paths."""
-    if not isinstance(raw, dict):
-        raw = {}
-        
-    diff_raw = str(raw.get("diff", ""))
-    diff = clean_untrusted_text(diff_raw, MAX_DIFF_CHARS)
-    
-    changed_files = raw.get("changed_files", [])
-    if not isinstance(changed_files, list):
-        changed_files = []
-    
-    cleaned_files = []
-    for f in changed_files:
-        if isinstance(f, str):
-            f_cleaned = clean_untrusted_text(f, MAX_PATH_LENGTH)
-            if f_cleaned:
-                cleaned_files.append(f_cleaned)
-                
-    timestamp = raw.get("timestamp")
-    if isinstance(timestamp, str):
-        try:
-            timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except Exception:
-            timestamp = datetime.now(timezone.utc)
-    elif not isinstance(timestamp, datetime):
-        timestamp = datetime.now(timezone.utc)
 
-    return PRPayload(
-        pr_number=int(raw.get("pr_number", 0)),
-        repo=str(raw.get("repo", "")),
-        changed_files=cleaned_files,
-        diff=diff,
-        timestamp=timestamp,
-        head_sha=str(raw.get("head_sha", "")) or None,
-        skip_autofix=bool(raw.get("skip_autofix", False)),
-    )
+def sanitize_payload(payload: PRPayload) -> tuple[PRPayload, list[str]]:
+    """Return a cleaned payload and the reasons, if any, it cannot be analysed in full."""
+    problems = [payload.incomplete_reason] if payload.incomplete_reason else []
+    diff = payload.diff.replace("\x00", "")
+    if not diff.strip() and not payload.incomplete_reason:
+        problems.append("No diff content was received.")
+    if len(diff) > MAX_DIFF_CHARS:
+        problems.append(f"The diff is larger than {MAX_DIFF_CHARS:,} characters; only the start was analysed.")
+        diff = diff[:MAX_DIFF_CHARS]
+    files = []
+    for name in payload.changed_files:
+        if len(name) > MAX_PATH_LENGTH or "\x00" in name:
+            problems.append("A changed file has an invalid path and was skipped.")
+        else:
+            files.append(name)
+    return payload.model_copy(update={"diff": diff, "changed_files": files}), problems

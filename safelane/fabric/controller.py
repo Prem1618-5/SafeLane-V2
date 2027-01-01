@@ -6,6 +6,7 @@ from safelane.contracts import (
     MODULE_LABELS, MODULE_WEIGHTS, SecurityFinding
 )
 
+from safelane.fabric.inputs import sanitize_payload
 from safelane.fabric.security_preflight import run_preflight
 from safelane.fabric.verdict import build_verdict
 
@@ -31,11 +32,13 @@ async def run_module(name: str, runner, request: AnalysisRequest, repo_context: 
             risk_score_modifier=50,
             findings=[f"{MODULE_LABELS.get(name, name)} could not complete: {type(error).__name__}."],
             recommended_action="Perform manual review before merging.",
+            analysed=False,
         )
 
 async def orchestrate(payload: PRPayload, repo_context: RepoContext | None = None) -> VerdictReport:
     """Full SafeLane pipeline: normalize → preflight → evidence → verdict."""
-    # 1. Build AnalysisRequest from PRPayload
+    # 1. Clean untrusted text, then build the request the modules see
+    payload, problems = sanitize_payload(payload)
     request = AnalysisRequest.from_pr_payload(payload)
     
     # 2. Run Security Preflight (deterministic, before evidence)
@@ -63,7 +66,8 @@ async def orchestrate(payload: PRPayload, repo_context: RepoContext | None = Non
         security_findings=security_findings,
         repo=payload.repo,
         head_sha=payload.head_sha,
-        rollback_strategy=repo_context.rollback_strategy if repo_context else "branch"
+        rollback_strategy=repo_context.rollback_strategy if repo_context else "branch",
+        not_analysed=problems,
     )
     
     return verdict_report

@@ -3,6 +3,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy import String, Integer, DateTime, Boolean, Text, select, UniqueConstraint
 
@@ -63,10 +64,6 @@ class Registration(Base):
     repo: Mapped[str] = mapped_column(String, nullable=False)
     encrypted_token: Mapped[str] = mapped_column(String, nullable=False)
     orchestrator_url: Mapped[str] = mapped_column(String, nullable=True)
-    azure_search_endpoint: Mapped[str] = mapped_column(String, nullable=True)
-    azure_search_key: Mapped[str] = mapped_column(String, nullable=True)
-    azure_tenant_id: Mapped[str] = mapped_column(String, nullable=True)
-    azure_workspace_id: Mapped[str] = mapped_column(String, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     sync_error: Mapped[str] = mapped_column(String, nullable=True)
@@ -102,6 +99,9 @@ class AnalysisRecord(Base):
 
 class PullRequestRecord(Base):
     __tablename__ = "pull_request_records"
+    __table_args__ = (
+        UniqueConstraint('registration_id', 'pr_number', name='uq_pr_record_reg_pr'),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     registration_id: Mapped[int] = mapped_column(Integer, nullable=False)
     pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -228,19 +228,29 @@ async def save_analysis_record(
     head_sha: str | None,
     report,
 ) -> AnalysisRecord:
+    """Store the analysis for a commit, replacing an earlier result for the same commit."""
+    values = dict(
+        confidence_score=report.confidence_score,
+        decision=report.decision,
+        risk_brief=report.risk_brief,
+        rollback_playbook=report.rollback_playbook,
+        evidence_json=json.dumps([er.model_dump() for er in report.evidence_results]),
+        security_findings_json=json.dumps([sf.model_dump() for sf in report.security_findings]),
+    )
     async with async_session() as session:
-        record = AnalysisRecord(
-            registration_id=registration_id,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            confidence_score=report.confidence_score,
-            decision=report.decision,
-            risk_brief=report.risk_brief,
-            rollback_playbook=report.rollback_playbook,
-            evidence_json=json.dumps([er.model_dump() for er in report.evidence_results]),
-            security_findings_json=json.dumps([sf.model_dump() for sf in report.security_findings]),
-        )
-        session.add(record)
+        record = None
+        if registration_id is not None and head_sha:
+            record = (await session.execute(select(AnalysisRecord).where(
+                AnalysisRecord.registration_id == registration_id,
+                AnalysisRecord.pr_number == pr_number,
+                AnalysisRecord.head_sha == head_sha,
+            ))).scalars().first()
+        if record:
+            for name, value in values.items():
+                setattr(record, name, value)
+        else:
+            record = AnalysisRecord(registration_id=registration_id, pr_number=pr_number, head_sha=head_sha, **values)
+            session.add(record)
         await session.commit()
         await session.refresh(record)
         return record
@@ -290,12 +300,30 @@ async def get_analysis_by_sha(registration_id: int, pr_number: int, head_sha: st
 # ── Pull Request Record CRUD ──
 
 async def save_pr_record(**kwargs) -> PullRequestRecord:
-    async with async_session() as session:
-        record = PullRequestRecord(**kwargs)
-        session.add(record)
-        await session.commit()
-        await session.refresh(record)
-        return record
+    """Insert or update the single row for (registration, PR number)."""
+    key = (
+        PullRequestRecord.registration_id == kwargs["registration_id"],
+        PullRequestRecord.pr_number == kwargs["pr_number"],
+    )
+    for attempt in range(2):
+        async with async_session() as session:
+            record = (await session.execute(
+                select(PullRequestRecord).where(*key).order_by(PullRequestRecord.id)
+            )).scalars().first()
+            if record:
+                for name, value in kwargs.items():
+                    setattr(record, name, value)
+            else:
+                record = PullRequestRecord(**kwargs)
+                session.add(record)
+            try:
+                await session.commit()
+            except IntegrityError:  # a concurrent sync inserted it first
+                if attempt:
+                    raise
+                continue
+            await session.refresh(record)
+            return record
 
 
 async def get_pr_records(registration_id: int, limit: int = 20) -> list[PullRequestRecord]:

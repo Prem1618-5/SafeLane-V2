@@ -7,6 +7,8 @@ from safelane.contracts import VerdictReport, MODULE_LABELS
 
 logger = logging.getLogger('safelane.publisher')
 
+RETRY_DELAYS = (1, 2)  # seconds between attempts
+
 def table_cell(value: str, limit: int = 160) -> str:
     """Sanitize a value for use in a markdown table cell."""
     if not value:
@@ -17,7 +19,7 @@ def table_cell(value: str, limit: int = 160) -> str:
 def render_comment(report: VerdictReport) -> str:
     """Build a fixed-template PR comment from a VerdictReport."""
     
-    decision_display = "GREENLIGHT" if report.decision == "greenlight" else "BLOCKED"
+    decision_display = report.decision.upper()
     
     lines = [
         "## SafeLane Change Assurance Report",
@@ -72,15 +74,16 @@ async def post_pr_comment(repo: str, pr_number: int, body: str, token: str) -> b
     }
     
     async with httpx.AsyncClient() as client:
-        for attempt in range(3):
+        for attempt in range(len(RETRY_DELAYS) + 1):
             try:
                 response = await client.post(url, headers=headers, json={"body": body})
                 if response.status_code == 201:
                     return True
                 logger.warning(f"Failed to post comment. Status: {response.status_code}, Body: {response.text}")
             except Exception as e:
-                logger.warning(f"Exception posting comment (attempt {attempt+1}/3): {e}")
-            await asyncio.sleep(2 ** attempt)
+                logger.warning(f"Exception posting comment (attempt {attempt+1}): {e}")
+            if attempt < len(RETRY_DELAYS):
+                await asyncio.sleep(RETRY_DELAYS[attempt])
             
     logger.error("Final failure posting PR comment.")
     return False
@@ -114,17 +117,35 @@ async def publish_verdict(report: VerdictReport, repo: str, pr_number: int, toke
                 
     return success
 
+def status_for(report: VerdictReport) -> tuple[str, str]:
+    """Commit status for a report. Only a complete, unblocked analysis is a success."""
+    if report.decision == "greenlight":
+        return "success", "No blocking evidence found in the checks that ran"
+    if report.decision == "inconclusive":
+        return "error", f"Could not analyse: {report.not_analysed[0]}"
+    return "failure", f"Blocked - score {report.confidence_score}/100"
+
+async def publish_status(repo: str, sha: str, token: Optional[str], state: str, description: str) -> bool:
+    """Set the SafeLane commit status. A required status that is missing or not a success blocks merging."""
+    if not token or "/" not in repo:
+        return False
+    from platform_app.server.services.github_service import post_commit_status
+    owner, name = repo.split("/", 1)
+    try:
+        return await post_commit_status(token, owner, name, sha, state, description, "")
+    except httpx.HTTPError as e:
+        logger.error(f"Could not set commit status: {type(e).__name__}")
+        return False
+
 async def publish_commit_verdict(report: VerdictReport, repo: str, sha: str, token: str, target_url: str = "") -> bool:
     """Publish a commit status check and potentially a rollback playbook if blocked."""
     if not token:
         logger.warning("No GitHub token provided, skipping commit publication.")
         return False
 
-    state = "success" if report.decision == "greenlight" else "failure"
-    description = f"Score: {report.confidence_score}/100 - {report.decision.upper()}"
-    
+    state, description = status_for(report)
     from platform_app.server.services.github_service import post_commit_status
-    
+
     if "/" in repo:
         owner, repo_name = repo.split("/", 1)
         success = await post_commit_status(token, owner, repo_name, sha, state, description, target_url)
@@ -139,7 +160,7 @@ async def publish_commit_verdict(report: VerdictReport, repo: str, sha: str, tok
             "X-GitHub-Api-Version": "2022-11-28"
         }
         
-        body = f"## SafeLane Blocked Commit\\n\\n{report.rollback_playbook}"
+        body = f"## SafeLane Blocked Commit\n\n{report.rollback_playbook}"
         
         async with httpx.AsyncClient() as client:
             try:

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from typing import Annotated
 from platform_app.server.routers.auth import get_current_user
 from platform_app.server.services.db import (
@@ -7,17 +7,21 @@ from platform_app.server.services.db import (
     async_session, Registration, get_user_by_github_id,
 )
 from platform_app.server.services.auth_service import encrypt_token, decrypt_token
+from platform_app.server.services.github_service import user_administers_repo
 
 router = APIRouter()
 
 
 class RegistrationCreate(BaseModel):
-    owner: str
-    repo: str
-    azure_search_endpoint: str | None = None
-    azure_search_key: str | None = None
-    azure_tenant_id: str | None = None
-    azure_workspace_id: str | None = None
+    owner: str = Field(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+    repo: str = Field(pattern=r"^[A-Za-z0-9._-]{1,100}$")
+
+    @field_validator("repo")
+    @classmethod
+    def not_a_path_segment(cls, value: str) -> str:
+        if value in (".", ".."):
+            raise ValueError("invalid repository name")
+        return value
 
 
 @router.get("/")
@@ -50,6 +54,14 @@ async def create_new_registration(
 
     # Re-encrypt with the user's token for this registration
     token = decrypt_token(user.encrypted_token)
+    # Connecting a repo lets SafeLane act on it, so GitHub must confirm the user administers it.
+    if not await user_administers_repo(token, req.owner, req.repo):
+        raise HTTPException(status_code=403, detail="You need admin access to this repository on GitHub.")
+
+    for existing in await list_registrations(user_id):
+        if (existing.owner.lower(), existing.repo.lower()) == (req.owner.lower(), req.repo.lower()):
+            return {"id": existing.id, "status": "exists"}
+
     encrypted = encrypt_token(token)
 
     reg = await create_registration(
@@ -57,10 +69,6 @@ async def create_new_registration(
         owner=req.owner,
         repo=req.repo,
         encrypted_token=encrypted,
-        azure_search_endpoint=req.azure_search_endpoint,
-        azure_search_key=req.azure_search_key,
-        azure_tenant_id=req.azure_tenant_id,
-        azure_workspace_id=req.azure_workspace_id,
     )
     from platform_app.server.services import sync_service
     background_tasks.add_task(sync_service.sync_repository, reg.id)

@@ -77,17 +77,6 @@ async def test_multiple_findings(base_request):
     assert result.risk_score_modifier == 60
 
 @pytest.mark.unit
-async def test_llm_failure_fallback(base_request):
-    base_request.diff = "- try:\n-     pass"
-    
-    with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://fake"}):
-        with patch("safelane.evidence.change_intelligence._reword_findings_with_llm", side_effect=Exception("LLM down")):
-            result = await run(base_request)
-            assert result.status == "warning"
-            assert result.risk_score_modifier == 30
-            assert any("error handling" in f for f in result.findings)
-
-@pytest.mark.unit
 async def test_llm_failure_fallback_integration(base_request):
     base_request.diff = "- try:\n-     pass"
     
@@ -98,4 +87,3 @@ async def test_llm_failure_fallback_integration(base_request):
             assert result.status == "warning"
             assert result.risk_score_modifier == 30
             assert any("error handling" in f for f in result.findings)
-

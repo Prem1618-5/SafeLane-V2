@@ -1,7 +1,9 @@
 import logging
 import httpx
 from pathlib import Path
+from urllib.parse import quote
 
+from safelane import diffs
 from safelane.contracts import AnalysisRequest, RepoContext, EvidenceResult
 
 logger = logging.getLogger('safelane.verification_readiness')
@@ -53,7 +55,8 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
             status="warning",
             risk_score_modifier=25,
             findings=["No GitHub token — cannot verify test coverage"],
-            recommended_action="Manual test review recommended"
+            recommended_action="Manual test review recommended",
+            analysed=False,
         )
 
     findings = []
@@ -61,9 +64,10 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
     deleted_tests = 0
 
     # 1. Detect deleted test files
+    deleted_paths = {c.path for c in diffs.parse(request.diff) if c.status == "deleted"}
     for file_path in request.changed_files:
         if is_test_file(file_path):
-            if f"--- a/{file_path}" in request.diff and "+++ /dev/null" in request.diff:
+            if file_path in deleted_paths:
                 deleted_tests += 1
                 findings.append(f"Deleted test file detected: {file_path}")
 
@@ -73,6 +77,7 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
         if Path(f).suffix in [".py", ".js", ".jsx", ".ts", ".tsx", ".go"]
         and not Path(f).name.endswith("__init__.py")
         and not is_test_file(f)
+        and f not in deleted_paths
     ]
 
     repository = request.repository or f"{repo_context.owner}/{repo_context.repo}"
@@ -93,7 +98,10 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
             try:
                 for p in possible_paths:
                     p = p.replace("\\\\", "/").replace("//", "/")
-                    resp = await client.get(f"https://api.github.com/repos/{repository}/contents/{p}")
+                    # Look at the PR's own commit: on the default branch a test the PR adds is
+                    # invisible, and one it deletes still looks present.
+                    ref = f"?ref={quote(request.head_sha, safe='')}" if request.head_sha else ""
+                    resp = await client.get(f"https://api.github.com/repos/{repository}/contents/{quote(p)}{ref}")
                     if resp.status_code == 200:
                         test_exists = True
                         break
@@ -108,7 +116,8 @@ async def run(request: AnalysisRequest, repo_context: RepoContext | None = None)
                     status="warning",
                     risk_score_modifier=25,
                     findings=["GitHub API error — manual test review recommended"],
-                    recommended_action="Manual test review recommended"
+                    recommended_action="Manual test review recommended",
+                    analysed=False,
                 )
 
             if not test_exists:

@@ -23,10 +23,6 @@ async def test_db_hit_active_returns_decrypted_context():
     mock_reg.id = 42
     mock_reg.is_active = True
     mock_reg.encrypted_token = "encrypted_value"
-    mock_reg.azure_search_endpoint = "https://search.example.com"
-    mock_reg.azure_search_key = "search-key"
-    mock_reg.azure_tenant_id = "tenant-id"
-    mock_reg.azure_workspace_id = "workspace-id"
     mock_reg.custom_holiday_dates = None
     mock_reg.deploy_window_start_utc = None
     mock_reg.deploy_window_end_utc = None
@@ -42,7 +38,6 @@ async def test_db_hit_active_returns_decrypted_context():
     assert ctx.owner == "myorg"
     assert ctx.repo == "myrepo"
     assert ctx.registration_id == "42"
-    assert ctx.azure_search_endpoint == "https://search.example.com"
     mock_get_reg.assert_awaited_once_with("myorg", "myrepo")
     mock_decrypt.assert_called_once_with("encrypted_value")
 
@@ -120,13 +115,10 @@ def test_repo_context_has_correct_fields():
         owner="testorg",
         repo="testrepo",
         gh_token="token123",
-        azure_search_endpoint="https://search.example.com",
-        azure_search_key="key123",
     )
     assert ctx.owner == "testorg"
     assert ctx.repo == "testrepo"
     assert ctx.gh_token == "token123"
-    assert ctx.azure_search_endpoint == "https://search.example.com"
 
 
 @pytest.mark.unit
@@ -137,4 +129,3 @@ def test_repo_context_optional_fields():
     assert ctx.repo == "repo"
     assert ctx.gh_token is None
     assert ctx.registration_id is None
-    assert ctx.azure_search_endpoint is None

@@ -70,6 +70,7 @@ export default function PRDetail() {
   if (!data) return <div className="rounded-xl border border-slate-200 bg-white p-6 text-slate-600">Analysis not found.</div>;
 
   const isGreenlight = data.decision === 'GREENLIGHT';
+  const isInconclusive = data.decision === 'INCONCLUSIVE';
   const findings = data.security_findings || [];
   const evidence = data.evidence_results || [];
   const criticalCount = findings.filter((finding) => finding.severity === 'critical').length
@@ -78,14 +79,15 @@ export default function PRDetail() {
     + evidence.filter((module) => module.status === 'warning').length;
   const verdictStyles = isGreenlight
     ? 'border-emerald-200 bg-emerald-50/70'
-    : 'border-red-200 bg-red-50/70';
-  const verdictTextStyles = isGreenlight ? 'text-emerald-800' : 'text-red-800';
+    : isInconclusive ? 'border-amber-200 bg-amber-50/70' : 'border-red-200 bg-red-50/70';
+  const verdictTextStyles = isGreenlight ? 'text-emerald-800' : isInconclusive ? 'text-amber-800' : 'text-red-800';
   const VerdictIcon = isGreenlight ? ShieldCheck : FileWarning;
   const analysisTitle = data.pr_number === 0
     ? `Commit ${data.head_sha?.substring(0, 7) || ''}`
     : `Pull Request #${data.pr_number}`;
   const verdictSummary = isGreenlight
     ? 'SafeLane found no blocking evidence in this analysis.'
+    : isInconclusive ? 'Part of this change could not be analysed. See the risk brief for what is missing.'
     : criticalCount > 0
       ? `${criticalCount} critical finding${criticalCount === 1 ? '' : 's'} require remediation before this change can proceed.`
       : 'This change needs attention before it can proceed.';
@@ -152,7 +154,7 @@ export default function PRDetail() {
               Decision
             </div>
             <h2 id="verdict-heading" className={`mt-2 text-2xl font-bold tracking-tight sm:text-3xl ${verdictTextStyles}`}>
-              {isGreenlight ? 'Ready for review' : 'Change blocked'}
+              {isGreenlight ? 'Ready for review' : isInconclusive ? 'Could not analyse' : 'Change blocked'}
             </h2>
             <p className="mt-2 text-base leading-7 text-slate-700">{verdictSummary}</p>
             <div className="mt-4 flex flex-wrap gap-2 text-sm">
@@ -177,7 +179,7 @@ export default function PRDetail() {
             <div className="h-16 w-px bg-slate-200" aria-hidden="true" />
             <div className="min-w-[6.5rem]">
               <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Verdict</div>
-              <div className={`mt-1 flex items-center gap-2 text-lg font-bold ${isGreenlight ? 'text-emerald-600' : 'text-red-600'}`}>
+              <div className={`mt-1 flex items-center gap-2 text-lg font-bold ${isGreenlight ? 'text-emerald-600' : isInconclusive ? 'text-amber-600' : 'text-red-600'}`}>
                 <VerdictIcon className="h-5 w-5" aria-hidden="true" />
                 {data.decision}
               </div>
