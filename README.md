@@ -122,7 +122,7 @@ uvicorn platform_app.server.app:app --env-file .env --port 8000
 their name is recorded. Set `REQUIRE_SECOND_PERSON=true` so nobody can accept their own change.
 
 **To also run each repository's tests**, set `RUN_REPO_TESTS=true` and start a worker on a Linux machine with gVisor:
-`python -m platform_app.server.worker` (it reads the same settings from its environment).
+`python -m platform_app.run_worker`. It reads the same `.env` and must reach the same database.
 
 Pull requests into other branches get a check named `SafeLane (branch)`. Merge queues are not supported yet.
 

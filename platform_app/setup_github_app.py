@@ -113,7 +113,7 @@ def main() -> int:
         return 2
     server = HTTPServer(("127.0.0.1", args.port), make_handler(args, Path(args.env).resolve(), secrets.token_urlsafe(24), convert))
     server.finished = False
-    print(f"Open http://127.0.0.1:{args.port} in a browser on this computer.")
+    print(f"Open http://127.0.0.1:{args.port} in a browser on this computer.", flush=True)
     webbrowser.open(f"http://127.0.0.1:{args.port}")
     while not server.finished:
         server.handle_request()

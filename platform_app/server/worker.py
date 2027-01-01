@@ -1,6 +1,6 @@
 """Analyse queued pull requests and report each one as a GitHub check.
 
-    python -m platform_app.server.worker
+    python -m platform_app.run_worker
 
 The change is read with git, at the exact commits named in the job, so very large pull requests
 are not cut short. With RUN_REPO_TESTS=true the repository's tests also run before and after the
