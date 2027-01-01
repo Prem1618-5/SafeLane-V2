@@ -1,13 +1,14 @@
 import json
 import shutil
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from safelane import cli
 from safelane.core import memory, project
-from safelane.core.memory import Guard, place, read_store, valid_test, write_store
-from safelane.core.testrun import Setup, TestRun, compare, compare_commits
+from safelane.core.memory import Guard, StoreProblem, place, read_store, valid_test, write_store
+from safelane.core.testrun import Runner, Setup, TestRun, compare, compare_commits
 from tests.core.test_check import commit, run_git
 from tests.core.test_testrun import needs_gvisor, offline  # noqa: F401
 
@@ -98,8 +99,96 @@ def test_memory_cannot_be_edited_by_the_change_it_judges(remembered, tmp_path):
     (remembered / "calc.py").write_text(CODE)
     (remembered / "tests/test_calc.py").write_text(OLD_TEST)
     (remembered / ".safelane/guards.json").write_text('{"guards": []}')
+    result = compare(remembered, tmp_path)
+    assert len(result.replay.returned) == len(result.replay.forgotten) == 1 and result.exit_code == 1
+
+
+@needs_gvisor
+@pytest.mark.parametrize("damage", ["{", '{"guards": [{"test": "a.py::t", "file": "000000000000000000000000"}]}', "no copy"])
+def test_a_damaged_memory_cannot_be_merged(remembered, tmp_path, damage):
+    if damage == "no copy":
+        next((remembered / ".safelane/guards").iterdir()).unlink()
+    else:
+        (remembered / ".safelane/guards.json").write_text(damage)
     result = compare(remembered, tmp_path, accept_dropped=True)
-    assert len(result.replay.returned) == 1 and result.exit_code == 1
+    assert result.exit_code == 2 and "memory is damaged" in " ".join(result.not_analysed)
+
+
+CONFTEST = "import pytest\n\n@pytest.fixture\ndef expected():\n    return 1.5\n"
+USES_IT = "from calc import half\n\ndef test_odd(expected):\n    assert half(3) == expected\n"
+
+
+@needs_gvisor
+@pytest.mark.parametrize("code,conftest,kind", [
+    (CODE, CONFTEST.replace("1.5", "1"), "unclear"),  # the bug returns and the fixture is bent to match
+    (FIXED, CONFTEST.replace("import pytest", "import pytest  # tidy"), None),
+])
+def test_a_returning_bug_cannot_hide_in_a_fixture(repo, offline, tmp_path, code, conftest, kind):
+    (repo / "tests/conftest.py").write_text(CONFTEST)
+    start = commit(repo, "tests/test_calc.py", USES_IT)
+    (repo / "calc.py").write_text(code)
+    head = commit(repo, "tests/conftest.py", conftest)
+    result = compare_commits(repo, start, head, tmp_path, [Guard("tests/test_calc.py::test_odd", USES_IT.encode())])
+    assert [k for k in ("returned", "unclear", "unread", "stale") if getattr(result.replay, k)] == ([kind] if kind else [])
+    assert result.exit_code == (2 if kind else 0)
+
+
+@needs_gvisor
+def test_many_versions_of_one_file_fit_in_one_run(repo, offline, tmp_path, monkeypatch):
+    guards = [Guard("tests/test_calc.py::test_odd", f"{NEW_TEST}\n# version {i}\n".encode()) for i in range(12)]
+    runs = []
+    real = Runner.run_once
+    monkeypatch.setattr(Runner, "run_once", lambda self, *a: runs.append(a) or real(self, *a))
+    (repo / "tests/test_calc.py").write_text(NEW_TEST + "\n")
+    head = commit(repo, "x.txt", "")
+    result = compare_commits(repo, run_git(repo, "rev-parse", "HEAD~1").stdout.strip(), head, tmp_path, guards)
+    assert (result.exit_code, result.replay.checked, len(runs)) == (0, 12, 3)
+
+
+@needs_gvisor
+def test_one_blocked_path_does_not_affect_other_entries(repo, offline, tmp_path):
+    other = "from calc import half\n\ndef test_even():\n    assert half(8) == 4\n"
+    start = commit(repo, "tests/test_more.py", other)
+    (repo / "tests/test_calc.py").unlink()
+    (repo / "tests/test_calc.py").mkdir()
+    head = commit(repo, "tests/test_calc.py/keep.txt", "")
+    guards = [Guard("tests/test_calc.py::test_odd", NEW_TEST.encode()), Guard("tests/test_more.py::test_even", other.encode() + b"# old")]
+    result = compare_commits(repo, start, head, tmp_path, guards)
+    assert [g.test for g in result.replay.unclear] == ["tests/test_calc.py::test_odd"] and result.replay.unread == []
+
+
+def scripted(tmp_path, *runs):
+    """Replay one guard against scripted results, in order: new, new again, old, old again."""
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+    queue = list(runs)
+    runner = SimpleNamespace(run_once=lambda *a: queue.pop(0))
+    out = memory.replay(runner, [Guard("test_a.py::t", b"x")], tmp_path / "old", tmp_path / "new", Setup(), TestRun(), Setup(), time.monotonic() + 99)
+    return [k for k in ("returned", "unclear", "unread", "stale") if getattr(out, k)], len(queue)
+
+
+T = "test_a.py::t"
+OK, BAD, CUT, NONE = (lambda: TestRun(passed={T})), (lambda: TestRun(failed={T})), (lambda: TestRun(problem="stopped")), (lambda: TestRun())
+
+
+@pytest.mark.parametrize("runs,expected", [
+    ((BAD, OK), []),  # flaky on the new code
+    ((BAD, BAD, OK), ["returned"]),
+    ((BAD, BAD, BAD, OK), ["returned"]),  # flaky on the old code is not "already broken"
+    ((BAD, BAD, BAD, BAD), ["stale"]),
+    ((BAD, BAD, CUT, CUT), ["unread"]),  # the old code could not be checked: never a pass
+    ((CUT, CUT, OK), ["unread"]),
+    ((NONE, NONE, OK), ["unclear"]),
+])
+def test_each_outcome(tmp_path, runs, expected):
+    assert scripted(tmp_path, *(r() for r in runs)) == (expected, 0)
+
+
+def test_out_of_time_is_never_a_pass(tmp_path):
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+    out = memory.replay(None, [Guard(T, b"x")], tmp_path / "old", tmp_path / "new", Setup(), TestRun(), Setup(), time.monotonic())
+    assert len(out.unread) == 1
 
 
 @needs_gvisor
@@ -126,7 +215,7 @@ def test_guards_from_outside_work_on_bare_commits_and_differing_versions(repo, o
               Guard("tests/test_gone.py::test_x", None)]
     result = compare_commits(repo, start, head, tmp_path, guards, learn=True)
     assert [g.test for g in result.replay.returned] == ["tests/test_calc.py::test_odd", "tests/test_calc.py::test_seven"]
-    assert [g.test for g in result.replay.unclear] == ["tests/test_gone.py::test_x"] and result.learned == []
+    assert [g.test for g in result.replay.unread] == ["tests/test_gone.py::test_x"] and result.learned == []
 
 
 @needs_gvisor
@@ -145,28 +234,33 @@ def test_flaky_tests_are_not_remembered(tmp_path):
     runs = [TestRun(failed={t + "real", t + "lucky", t + "late"}), TestRun(passed={t + "real", t + "lucky", t + "late"}),
             TestRun(failed={t + "real", t + "late"}, passed={t + "lucky"}), TestRun(passed={t + "real"}, failed={t + "late"})]
     runner = SimpleNamespace(run_once=lambda *a: runs.pop(0))
-    learned = memory.learn(runner, old, new, Setup(), TestRun(passed={t + "real", t + "lucky", t + "late"}), Setup())
+    learned = memory.learn(runner, old, new, Setup(), TestRun(passed={t + "real", t + "lucky", t + "late"}), Setup(), time.monotonic() + 99)
     assert [g.test for g in learned] == [t + "real"] and runs == []
 
 
-def test_store_ignores_what_it_cannot_trust(tmp_path):
-    (tmp_path / "outside.txt").write_text("secret")
-    repo = tmp_path / "r"
-    repo.mkdir()
-    write_store(repo, [Guard("tests/a.py::t", b"good"), Guard("tests/a.py::u", b"good")], "n")
-    store = json.loads((repo / ".safelane/guards.json").read_text())
-    store["guards"] += [{"test": "../x.py::t", "file": "0" * 24}, {"test": "a.py::t", "file": "../../../outside"}, {"test": 3, "file": "0" * 24}]
-    (repo / ".safelane/guards.json").write_text(json.dumps(store))
-    assert [g.test for g in read_store(repo)] == ["tests/a.py::t", "tests/a.py::u"]
-    stored = next((repo / ".safelane/guards").iterdir())
-    stored.write_bytes(b"edited")
-    assert [g.text for g in read_store(repo)] == [None, None]
-    stored.unlink()
-    stored.symlink_to(tmp_path / "outside.txt")
-    assert [g.text for g in read_store(repo)] == [None, None]
+@pytest.mark.parametrize("entry", [{"test": "../x.py::t", "file": "0" * 24}, {"test": "a.py::t", "file": "../../../outside"}, {"test": 3, "file": "0" * 24}, 7])
+def test_a_store_with_a_strange_entry_is_damaged_not_shorter(tmp_path, entry):
+    write_store(tmp_path, [Guard("tests/a.py::t", b"good"), Guard("tests/a.py::u", b"good")], "n")
+    index = tmp_path / ".safelane/guards.json"
+    store = json.loads(index.read_text())
+    assert len(read_store(tmp_path)) == len(store["guards"]) == 2
+    index.write_text(json.dumps({"guards": [*store["guards"], entry]}))
+    with pytest.raises(StoreProblem):
+        read_store(tmp_path)
 
 
-@pytest.mark.parametrize("link", [".safelane", ".safelane/guards", ".safelane/guards.json"])
+def test_learning_replaces_a_planted_link_instead_of_writing_through_it(tmp_path):
+    hook = tmp_path / ".git/hooks/pre-push"
+    hook.parent.mkdir(parents=True)
+    hook.write_text("mine")
+    name = memory._digest(b"planted")
+    (tmp_path / ".safelane/guards").mkdir(parents=True)
+    (tmp_path / f".safelane/guards/{name}.txt").symlink_to("../../.git/hooks/pre-push")
+    write_store(tmp_path, [Guard("a.py::t", b"planted")], "n")
+    assert hook.read_text() == "mine" and [g.text for g in read_store(tmp_path)] == [b"planted"]
+
+
+@pytest.mark.parametrize("link", [".safelane", ".safelane/guards"])
 def test_writing_never_follows_a_link_out(tmp_path, link):
     outside, repo = tmp_path / "outside", tmp_path / "r"
     outside.mkdir()

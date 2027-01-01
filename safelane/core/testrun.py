@@ -12,7 +12,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pydantic import Field, field_validator
@@ -79,6 +79,7 @@ class Comparison:
     accept_dropped: bool = False  # a person said the removals are intended
     replay: memory.Replay = field(default_factory=memory.Replay)
     learned: list[memory.Guard] = field(default_factory=list)  # fail without this change, pass with it
+    learned_more: int = 0  # others that were left out, to keep one change from filling the memory
 
     @property
     def broken(self) -> list[str]:
@@ -100,7 +101,10 @@ class Comparison:
             reasons.append("the two runs got different packages, so they cannot be compared fairly")
         if not self.after.passed and not reasons:
             reasons.append("after: no test passed, so nothing was confirmed")
-        reasons += [f"a remembered test cannot be run any more: {g.test}" for g in self.replay.unclear]
+        reasons += [f"this change keeps a remembered test from being checked: {g.test}" for g in self.replay.unclear[:20]]
+        reasons += [f"a remembered test could not be checked: {g.test}" for g in self.replay.unread[:20]]
+        if self.replay.problem:
+            reasons.append(f"the repository's memory is damaged: {self.replay.problem}")
         return reasons
 
     @property
@@ -171,8 +175,9 @@ class Runner:
         best.setup = setup if best is out else Setup()
         return best
 
-    def run_once(self, source: Path, setup: Setup, only: list[str] | None = None) -> TestRun:
-        """One run, of everything or of the `only` test files."""
+    def run_once(self, source: Path, setup: Setup, only: list[str] | None = None, seconds: float | None = None) -> TestRun:
+        """One run, of everything or of the `only` test files, in at most `seconds`."""
+        limits = replace(self.limits, seconds=min(self.limits.seconds, seconds)) if seconds else self.limits
         found = projects.read_project(source)
         try:
             python = projects.choose_python(found.requires_python)
@@ -190,7 +195,7 @@ class Runner:
             result = run([python, "-m", "pytest", "-vv", "--color=no", "--tb=short", "-p", "no:cacheprovider",
                           "-o", "addopts=", "-o", "log_cli=false", f"--timeout={self.test_seconds}", "--continue-on-collection-errors", "--rootdir=/work",
                           *(f"./{name}" for name in only or [])],
-                         workspace=source, mounts=(Mount(deps, "/deps"), Mount(Path(meta), "/meta")), limits=self.limits,
+                         workspace=source, mounts=(Mount(deps, "/deps"), Mount(Path(meta), "/meta")), limits=limits,
                          hide_system_packages=True,
                          env={**setup.env, "PYTHONPATH": ":".join(path), "PYTHONDONTWRITEBYTECODE": "1", "CI": "1",
                               "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
@@ -271,13 +276,24 @@ def _compare(repo: Path, start: str, commit: str | None, cache: Path, team: Team
                 again = Comparison(start[:12], old_again, new_again)
                 result.flaky = (set(result.broken) | set(result.dropped)) - set(again.broken) - set(again.dropped)
         # The memory as it was before this change: a change cannot edit what it is checked against.
-        own, kept = memory.read_store(old), {g.key for g in memory.read_store(new)}
+        # Its own copy must be in order too, or the damage would reach everyone after the merge.
+        own, kept, problem = [], [], None
+        try:
+            kept = memory.read_store(new)
+            own = memory.read_store(old)
+        except memory.StoreProblem as e:
+            problem = str(e)
+        keys = {g.key for g in kept}
+        forgotten = [g for g in own if g.key not in keys]
+        asked = [g for g in own if not (accept_dropped and g.key not in keys)] + (guards or [])
         old_setup, new_setup = before.setup or Setup(), after.setup or Setup()
-        if guards or own:
-            result.replay = memory.replay(runner, [*own, *(guards or [])], old, new, old_setup, after, new_setup)
-            result.replay.forgotten = [g for g in own if g.key not in kept]
+        deadline = time.monotonic() + memory.SECONDS
+        if asked:
+            result.replay = memory.replay(runner, asked, old, new, old_setup, after, new_setup, deadline)
+        result.replay.forgotten, result.replay.problem = forgotten, problem
         if learn and result.exit_code == 0:  # a change that is not clean has nothing to teach
-            result.learned = memory.learn(runner, old, new, old_setup, after, new_setup)
+            found = memory.learn(runner, old, new, old_setup, after, new_setup, deadline)
+            result.learned, result.learned_more = found[:memory.MAX_LEARNED], len(found[memory.MAX_LEARNED:])
         if withheld:
             after.notes.append(f"likely secrets kept out of the sandbox: {', '.join(withheld[:5])}")
     return result

@@ -8,6 +8,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from safelane import demo
 from safelane.ai.config import config_path, load_team, state_dir
 from safelane.ai.providers import ProviderError
 from safelane.core import memory, sandbox
@@ -75,7 +76,7 @@ def _test(args) -> int:
         print(json.dumps({"verdict": r.verdict, "exit_code": r.exit_code, "base": r.base, "broken": r.broken, "dropped": r.dropped,
                           "flaky": sorted(r.flaky), "not_analysed": r.not_analysed, "notes": r.after.notes,
                           "passed_before": len(r.before.passed), "passed_after": len(r.after.passed), "remembered": m.checked,
-                          **{name: [g.test for g in getattr(m, name)] for name in ("returned", "forgotten", "stale")}}, indent=2))
+                          **{name: [g.test for g in getattr(m, name)] for name in ("returned", "unclear", "forgotten", "stale")}}, indent=2))
         return r.exit_code
     print(f"SafeLane tests: {r.verdict.upper()}  (compared with {r.base})")
     print(f"  passed {len(r.before.passed)} -> {len(r.after.passed)}, failed {len(r.before.failed)} -> {len(r.after.failed)}")
@@ -112,6 +113,11 @@ def _learn(args) -> int:
         return 2
     for g in r.learned:
         print(_safe(f"  proves the fix: {g.test}"))
+    if r.learned_more:
+        print(f"  and {r.learned_more} more that were left out; one change can add {memory.MAX_LEARNED}")
+    if any(git(repo, "check-ignore", "--no-index", "-z", "--stdin", ok=(0, 1), stdin="\0".join(
+            str(p.relative_to(repo)) for p in (repo / memory.FOLDER).rglob("*")))):
+        print(f"Your .gitignore hides parts of {memory.FOLDER}. Add a line with !{memory.FOLDER}/** to it, or the memory will be damaged.", file=sys.stderr)
     print(f"Remembered {added} new. Commit the {memory.FOLDER} folder to keep them for everyone.")
     return 0
 
@@ -176,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--base", help="branch the change will merge into (default: detected)")
     n.add_argument("--note", help="what was fixed (default: the last commit's subject)")
     n.set_defaults(run=_learn)
+    m = commands.add_parser("demo", help="see a real bug proven, fixed, remembered and caught (about a minute, no key needed)")
+    m.add_argument("--ai", action="store_true", help="also let your model look for the bug first")
+    m.set_defaults(run=lambda args: demo.main(state_dir(), load_team() if args.ai else None))
     d = commands.add_parser("doctor", help="show what works on this machine")
     d.set_defaults(run=_doctor)
     h = commands.add_parser("install-hook", help="check every git push in this repository")

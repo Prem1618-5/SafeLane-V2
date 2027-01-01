@@ -34,7 +34,7 @@ async def propose(repo_id: int, pr_number: int, commit: str, note: str, areas: l
         await session.execute(delete(GuardRecord).where(
             GuardRecord.repo_id == repo_id, GuardRecord.pr_number == pr_number, GuardRecord.status == "pending"))
         known = set((await session.execute(select(GuardRecord.test).where(
-            GuardRecord.repo_id == repo_id, GuardRecord.commit == commit))).scalars())
+            GuardRecord.repo_id == repo_id, GuardRecord.commit == commit, GuardRecord.pr_number == pr_number))).scalars())
         session.add_all(GuardRecord(repo_id=repo_id, test=t, commit=commit, blob=blob, pr_number=pr_number, note=note[:200],
                                     areas_json=json.dumps(areas[:200])) for t, blob in tests.items() if t not in known)
         await session.commit()
@@ -49,7 +49,10 @@ async def settle(repo_id: int, pr_number: int, head_sha: str, merged_into_defaul
                 GuardRecord.repo_id == repo_id, GuardRecord.status == "active"))).scalar() or 0
             ids = list((await session.execute(select(GuardRecord.id).where(*mine, GuardRecord.commit == head_sha)
                                               .order_by(GuardRecord.id).limit(max(0, MAX_ACTIVE - active)))).scalars())
-            await session.execute(update(GuardRecord).where(GuardRecord.id.in_(ids)).values(status="active"))
+            # Two pull requests can carry the same commit; remember its tests once.
+            twin = select(GuardRecord.test).where(GuardRecord.repo_id == repo_id, GuardRecord.commit == head_sha, GuardRecord.status == "active")
+            await session.execute(update(GuardRecord).where(GuardRecord.id.in_(ids), GuardRecord.test.not_in(twin)).values(
+                status="active").execution_options(synchronize_session=False))
         await session.execute(delete(GuardRecord).where(*mine))
         await session.commit()
 
@@ -78,9 +81,13 @@ async def close_pr(repo_id: int, pr: dict) -> None:
     """Settle a closed pull request, and retire what an admin knowingly accepted breaking in it."""
     default = pr["base"]["ref"] == (pr["base"].get("repo") or {}).get("default_branch")
     merged = bool(pr.get("merged")) and default
+    teaches = sum(g.pr_number == pr["number"] for g in await listing(repo_id, "pending"))
+    if merged and len(await listing(repo_id)) + teaches > MAX_ACTIVE:
+        await db.save_activity_event(repo_id, "memory_full", {"pr": pr["number"], "limit": MAX_ACTIVE})
     await settle(repo_id, pr["number"], pr["head"]["sha"], merged)
     analysis = await db.get_analysis_by_pr(repo_id, pr["number"])
     if merged and analysis and analysis.accepted_by and analysis.head_sha == pr["head"]["sha"] and analysis.tests_json:
-        ids = [g["id"] for name in ("returned", "unclear") for g in json.loads(analysis.tests_json).get(name, []) if g.get("id")]
+        ids = [g["id"] for name in ("returned", "unclear")  # never "unread": that was not the change's doing
+               for g in json.loads(analysis.tests_json).get(name, []) if g.get("id")]
         if ids and await retire(repo_id, ids, analysis.accepted_by):
             await db.save_activity_event(repo_id, "guards_retired", {"by": analysis.accepted_by, "pr": pr["number"], "guards": ids})

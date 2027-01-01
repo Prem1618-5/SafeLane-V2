@@ -57,8 +57,8 @@ passes on the new**. If so, it remembers that exact version of the test in a `.s
 From then on, `safelane test` replays the remembered version on every change. Editing, weakening or deleting the test
 does not help a change that brings the bug back. A change also cannot edit the memory it is judged by.
 
-If an intended change no longer fits an old test, a person first removes that entry from `.safelane/guards.json` in a
-change of its own (checked with `--accept-dropped`), and then makes the real change. Doing both at once stays blocked. The GitHub App does all of this by itself when a fix is merged.
+If an intended change no longer fits an old test, a person removes that entry from `.safelane/guards.json` and adds
+`--accept-dropped`. Without that flag, removing an entry is itself blocked. The GitHub App does all of this by itself when a fix is merged.
 
 ## Choose your model
 

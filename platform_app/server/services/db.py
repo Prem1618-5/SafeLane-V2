@@ -147,7 +147,7 @@ class Job(Base):
 class GuardRecord(Base):
     """Where to find the test, not the test itself: SafeLane keeps no copy of a repository's code."""
     __tablename__ = "guards"
-    __table_args__ = (UniqueConstraint('repo_id', 'test', 'commit', name='uq_guard'),)
+    __table_args__ = (UniqueConstraint('repo_id', 'test', 'commit', 'pr_number', name='uq_guard'),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     repo_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     test: Mapped[str] = mapped_column(String, nullable=False)

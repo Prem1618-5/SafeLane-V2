@@ -315,6 +315,32 @@ async def test_a_commit_pushed_after_the_analysis_teaches_nothing(learning):
     assert await guards.listing(1) == [] == await guards.listing(1, "pending")
 
 
+async def test_one_commit_in_two_pull_requests_is_remembered_once(hub):
+    reg = await db.upsert_app_repo(1, 100, "acme", "app")
+    for number in (5, 6):
+        await guards.propose(reg.id, number, "c" * 40, "n", [], {"tests/a.py::t": "b" * 40})
+    await guards.settle(reg.id, 5, "c" * 40, False)  # merged into another branch, or closed
+    assert await guards.listing(reg.id) == []
+    await guards.settle(reg.id, 6, "c" * 40, True)
+    await guards.propose(reg.id, 7, "c" * 40, "n", [], {"tests/a.py::t": "b" * 40})
+    await guards.settle(reg.id, 7, "c" * 40, True)
+    assert [g.pr_number for g in await guards.listing(reg.id)] == [6] and await guards.listing(reg.id, "pending") == []
+
+
+async def test_accepting_retires_only_what_the_change_broke(hub):
+    reg = await db.upsert_app_repo(1, 100, "acme", "app")
+    await guards.propose(reg.id, 1, "c" * 40, "n", [], {f"tests/a.py::t{i}": "b" * 40 for i in range(4)})
+    await guards.settle(reg.id, 1, "c" * 40, True)
+    report = SimpleNamespace(confidence_score=1, decision="blocked", risk_brief="", rollback_playbook=None, evidence_results=[], security_findings=[])
+    kinds = ("returned", "unclear", "unread", "stale")
+    await db.save_analysis_record(reg.id, 5, "d" * 40, report, tests={k: [{"id": i + 1}] for i, k in enumerate(kinds)})
+    await db.mark_accepted(reg.id, 5, "d" * 40, "boss")
+    hub.pr |= {"state": "closed", "merged": True}
+    hub.pr["head"]["sha"] = "d" * 40
+    await send("pull_request", pr_event(hub, "closed"))
+    assert [g.id for g in await guards.listing(reg.id)] == [3, 4]
+
+
 async def test_only_admins_retire_and_only_in_their_own_repository(hub):
     reg, other = await db.upsert_app_repo(1, 100, "acme", "app"), await db.upsert_app_repo(1, 200, "acme", "other")
     for r in (reg, other):
@@ -483,7 +509,7 @@ def test_only_a_clear_pass_passes(decision, code, passes):
     report = SimpleNamespace(decision=decision, not_analysed=[], security_findings=[], evidence_results=[])
     run = SimpleNamespace(passed={"a"})
     tests = None if code is None else SimpleNamespace(exit_code=code, before=run, after=run, not_analysed=[], broken=[], dropped=[],
-                                                         replay=Replay(), learned=[])
+                                                         replay=Replay(), learned=[], learned_more=0)
     assert (worker.decide(report, tests).conclusion == "success") is passes
 
 

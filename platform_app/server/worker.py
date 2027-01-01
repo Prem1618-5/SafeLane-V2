@@ -85,8 +85,12 @@ def load_guards(full_name: str, records: list[db.GuardRecord], blobs: dict[str, 
     for i in range(0, len(missing), 50):
         try:
             fetch(full_name, missing[i:i + 50], token, folder)
-        except GitHubError as e:
-            logger.warning("Could not fetch remembered tests: %s", e)  # they are then reported as unclear
+        except GitHubError:
+            for commit in missing[i:i + 50]:  # one unavailable commit must not take the others with it
+                try:
+                    fetch(full_name, [commit], token, folder)
+                except GitHubError as e:
+                    logger.warning("Could not fetch a remembered test: %s", e)  # it is then reported as not checked
     found = []
     for r in records:
         try:
@@ -116,7 +120,10 @@ def decide(report: VerdictReport, tests: Comparison | None) -> Outcome:
             lines.append(f"Memory: {memory.checked} remembered test(s) checked.")
         if tests.learned:
             lines.append(f"Proves a fix: {len(tests.learned)} test(s) fail without this change and pass with it. "
-                         "They will be remembered once it is merged into the default branch.")
+                         "They will be remembered once it is merged into the default branch."
+                         + (f" {tests.learned_more} more were left out." if tests.learned_more else ""))
+        if memory.checked >= guards.MAX_ACTIVE:
+            lines.append("The memory is full, so new fixes are not remembered. Retire some entries in the dashboard.")
         worse = tests.exit_code == 1
         blocked |= worse
         lines.append(f"Tests: {len(tests.before.passed)} passed before, {len(tests.after.passed)} pass now.")
@@ -154,7 +161,9 @@ def _check_body(outcome: Outcome, gate: str | None, url: str | None) -> dict:
     if url:
         body["details_url"] = url
     if outcome.conclusion != "success":
-        body["actions"] = [{"label": "Accept the risk", "identifier": "accept", "description": "Admins only. For this commit only."}]
+        body["output"]["summary"] += ("\n\nAccepting applies to this commit only. If it is then merged, remembered tests it breaks or keeps from "
+                                      "running are retired.")
+        body["actions"] = [{"label": "Accept the risk", "identifier": "accept", "description": "Admins only. Retires memory it breaks."}]
     return body
 
 
@@ -208,7 +217,7 @@ async def analyse(config: AppConfig, reg: db.Registration, job: db.Job, title: s
         "flaky": sorted(tests.flaky)[:100], "not_analysed": tests.not_analysed, "verdict": tests.verdict,
         "remembered": tests.replay.checked, "learned": [g.test for g in tests.learned][:100],
         **{kind: [{"id": int(g.key) if g.key.isdigit() else None, "test": g.test, "note": g.note} for g in getattr(tests.replay, kind)][:100]
-           for kind in ("returned", "unclear", "stale", "forgotten")}} if tests else None,
+           for kind in ("returned", "unclear", "unread", "stale", "forgotten")}} if tests else None,
         decision={"success": "greenlight", "failure": "blocked" if outcome.title == "Blocked" else "inconclusive"}[outcome.conclusion])
     return outcome, gate
 
