@@ -17,11 +17,13 @@ perfect; a bug in gVisor itself or a hardware side channel is outside what this 
 from __future__ import annotations
 
 import ctypes
+import functools
 import glob
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -155,6 +157,7 @@ def run(argv: list[str], *, workspace: Path | None = None, env: dict[str, str] |
         hide_system_packages: bool = False) -> SandboxResult:
     """Run `argv` in a fresh sandbox and destroy it. `workspace` appears at /work."""
     runsc = find_runsc()
+    _clear_leftovers()
     rootless = os.geteuid() != 0
     name = f"safelane-{uuid.uuid4().hex}"
     hidden = system_package_dirs() if hide_system_packages else []
@@ -224,6 +227,20 @@ def _unmount_below(base: Path) -> None:
     for point in points:
         if point.startswith(f"{base}/"):
             libc.umount2(point.encode(), 2)  # MNT_DETACH: also works while something still holds it
+
+
+@functools.cache
+def _clear_leftovers() -> None:
+    """Once per process, remove what runs left behind when they were killed or the machine crashed.
+    Only our own folders, and only ones far older than any run can last."""
+    for base in Path(tempfile.gettempdir()).glob("safelane-sbx-*"):
+        try:
+            info = base.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and time.time() - info.st_mtime > 6 * 3600:
+                _unmount_below(base)
+                shutil.rmtree(base, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _destroy(flags, name, proc) -> None:

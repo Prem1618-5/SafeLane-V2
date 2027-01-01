@@ -1,4 +1,5 @@
 """Abuse tests: each fails if the control it covers is removed."""
+import os
 import shutil
 import subprocess
 import time
@@ -102,6 +103,23 @@ def test_nothing_is_left_behind(tmp_path, monkeypatch, code, limit):
     monkeypatch.setattr(sandbox.tempfile, "tempdir", str(tmp_path))
     assert py(code, limits=Limits(seconds=1.5)).limit_hit == limit
     assert list(tmp_path.iterdir()) == [] and str(tmp_path) not in open("/proc/self/mountinfo").read()
+
+
+def test_old_leftovers_are_cleared_but_nothing_else(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox.tempfile, "tempdir", str(tmp_path))
+    names = ["safelane-sbx-old", "safelane-sbx-new", "other-old", "target"]
+    for name in names:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "file").write_text("x")
+    (tmp_path / "safelane-sbx-link").symlink_to(tmp_path / "target")
+    for name in names:
+        if name != "safelane-sbx-new":
+            os.utime(tmp_path / name, (1, 1))
+    os.utime(tmp_path / "safelane-sbx-link", (1, 1), follow_symlinks=False)
+    sandbox._clear_leftovers.cache_clear()
+    sandbox._clear_leftovers()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["other-old", "safelane-sbx-link", "safelane-sbx-new", "target"]
+    assert (tmp_path / "target/file").exists()
 
 
 @needs_gvisor
